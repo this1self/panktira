@@ -129,6 +129,50 @@ final class TabState: Identifiable {
     /// Reset all column widths to default for the current document.
     func resetColumnWidths() {
         columnWidths = Array(repeating: Self.defaultColumnWidth, count: document.columnCount)
+        widthsBeforeAutoFit = nil
+    }
+
+    // MARK: - Auto-Fit All Columns
+
+    /// Column widths captured before "Auto-Fit All Columns" was turned on; nil when the toggle is off.
+    /// Kept in step with column insert/delete/move so restoring maps widths to the right columns.
+    private(set) var widthsBeforeAutoFit: [CGFloat]?
+
+    var isAutoFitAllActive: Bool { widthsBeforeAutoFit != nil }
+
+    /// Toggle between content-fitted widths for every column and the widths that were there before.
+    func toggleAutoFitAllColumns() {
+        if let saved = widthsBeforeAutoFit {
+            columnWidths = saved
+            widthsBeforeAutoFit = nil
+            syncColumnWidths()
+        } else {
+            syncColumnWidths()
+            widthsBeforeAutoFit = columnWidths
+            columnWidths = (0..<document.columnCount).map { Self.autoFitWidth(for: $0, in: document) }
+        }
+    }
+
+    /// Compute the optimal base width (unscaled) for a column by measuring its content.
+    static func autoFitWidth(for colIndex: Int, in document: CSVDocument) -> CGFloat {
+        let padding: CGFloat = 16 // horizontal padding inside cells
+        let headerFont = NSFont.systemFont(ofSize: baseBodyFontSize, weight: .semibold)
+        let bodyFont = NSFont.systemFont(ofSize: baseBodyFontSize)
+        let attrs = [NSAttributedString.Key.font: bodyFont]
+        let headerAttrs = [NSAttributedString.Key.font: headerFont]
+
+        // Measure header
+        let headerText = document.headerValue(column: colIndex) as NSString
+        var maxWidth = headerText.size(withAttributes: headerAttrs).width
+
+        // Measure all data rows
+        for row in 0..<document.rowCount {
+            let cellText = document.cellValue(row: row, column: colIndex) as NSString
+            let w = cellText.size(withAttributes: attrs).width
+            if w > maxWidth { maxWidth = w }
+        }
+
+        return max(minimumColumnWidth, ceil(maxWidth + padding))
     }
 
     // MARK: - Selection
@@ -632,6 +676,10 @@ final class TabState: Identifiable {
         let index = selectedColumn ?? 0
         let safeIndex = max(0, min(index, columnWidths.count))
         columnWidths.insert(Self.defaultColumnWidth, at: safeIndex)
+        if var saved = widthsBeforeAutoFit {
+            saved.insert(Self.defaultColumnWidth, at: max(0, min(index, saved.count)))
+            widthsBeforeAutoFit = saved
+        }
         document.insertColumnBefore(index)
     }
 
@@ -639,6 +687,10 @@ final class TabState: Identifiable {
         let index = selectedColumn ?? (document.columnCount - 1)
         let safeIndex = max(0, min(index + 1, columnWidths.count))
         columnWidths.insert(Self.defaultColumnWidth, at: safeIndex)
+        if var saved = widthsBeforeAutoFit {
+            saved.insert(Self.defaultColumnWidth, at: max(0, min(index + 1, saved.count)))
+            widthsBeforeAutoFit = saved
+        }
         document.insertColumnAfter(index)
     }
 
@@ -651,6 +703,14 @@ final class TabState: Identifiable {
             columnWidths = [Self.defaultColumnWidth]
         } else if maxCol < columnWidths.count {
             columnWidths.removeSubrange(minCol...maxCol)
+        }
+        if var saved = widthsBeforeAutoFit {
+            if minCol == 0, maxCol == document.columnCount - 1 {
+                saved = [Self.defaultColumnWidth]
+            } else if maxCol < saved.count {
+                saved.removeSubrange(minCol...maxCol)
+            }
+            widthsBeforeAutoFit = saved
         }
         document.deleteColumns(minCol...maxCol)
         syncColumnWidths()
@@ -681,6 +741,9 @@ final class TabState: Identifiable {
         if col > 0, col < columnWidths.count {
             columnWidths.swapAt(col, col - 1)
         }
+        if col > 0, let count = widthsBeforeAutoFit?.count, col < count {
+            widthsBeforeAutoFit?.swapAt(col, col - 1)
+        }
         document.moveColumnLeft(col)
         if col > 0 { selection = .single(row: sel.anchorRow, column: col - 1) }
     }
@@ -690,6 +753,9 @@ final class TabState: Identifiable {
         let col = sel.anchorColumn
         if col >= 0, col < columnWidths.count - 1 {
             columnWidths.swapAt(col, col + 1)
+        }
+        if col >= 0, let count = widthsBeforeAutoFit?.count, col < count - 1 {
+            widthsBeforeAutoFit?.swapAt(col, col + 1)
         }
         document.moveColumnRight(col)
         if col < document.columnCount - 1 { selection = .single(row: sel.anchorRow, column: col + 1) }

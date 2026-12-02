@@ -75,28 +75,6 @@ struct SpreadsheetView: View {
         return CellPosition(row: sel.anchorRow, column: sel.anchorColumn)
     }
 
-    /// Compute the optimal base width (unscaled) for a column by measuring its content.
-    private func autoFitWidth(for colIndex: Int) -> CGFloat {
-        let padding: CGFloat = 16 // horizontal padding inside cells
-        let headerFont = NSFont.systemFont(ofSize: TabState.baseBodyFontSize, weight: .semibold)
-        let bodyFont = NSFont.systemFont(ofSize: TabState.baseBodyFontSize)
-        let attrs = [NSAttributedString.Key.font: bodyFont]
-        let headerAttrs = [NSAttributedString.Key.font: headerFont]
-
-        // Measure header
-        let headerText = document.headerValue(column: colIndex) as NSString
-        var maxWidth = headerText.size(withAttributes: headerAttrs).width
-
-        // Measure all data rows
-        for row in 0..<document.rowCount {
-            let cellText = document.cellValue(row: row, column: colIndex) as NSString
-            let w = cellText.size(withAttributes: attrs).width
-            if w > maxWidth { maxWidth = w }
-        }
-
-        return max(TabState.minimumColumnWidth, ceil(maxWidth + padding))
-    }
-
     /// Handle double-click on the column resize handle: toggle auto-fit / default.
     private func handleAutoFit(for colIndex: Int) {
         while columnWidths.count <= colIndex {
@@ -109,7 +87,7 @@ struct SpreadsheetView: View {
             autoFittedColumns.remove(colIndex)
         } else {
             // Auto-fit to content
-            columnWidths[colIndex] = autoFitWidth(for: colIndex)
+            columnWidths[colIndex] = TabState.autoFitWidth(for: colIndex, in: document)
             autoFittedColumns.insert(colIndex)
         }
     }

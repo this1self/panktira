@@ -17,6 +17,12 @@ struct ContentView: View {
 
             Divider()
 
+            // Toolbar
+            ToolbarView(tabState: appState.activeTab)
+                .background(.regularMaterial)
+
+            Divider()
+
             // Active tab content
             TabContentView(appState: appState, tabState: appState.activeTab)
         }
@@ -63,8 +69,11 @@ struct ContentView: View {
             }
             .padding(.horizontal, 4)
         }
-        .frame(height: 30)
+        .frame(height: Self.barHeight)
     }
+
+    /// Shared height of the tab bar and the toolbar beneath it.
+    static let barHeight: CGFloat = 33
 
     // MARK: - Drop
 
@@ -129,6 +138,85 @@ private struct TabBarItem: View {
         .contentShape(Rectangle())
         .onTapGesture { onSelect() }
         .onHover { hovering in isHovering = hovering }
+    }
+}
+
+// MARK: - Toolbar
+
+/// Action buttons for the active tab, shown below the tab bar.
+private struct ToolbarView: View {
+    @Bindable var tabState: TabState
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ToolbarToggleButton(
+                systemImage: "arrow.left.and.right.text.vertical",
+                isOn: tabState.isAutoFitAllActive,
+                help: tabState.isAutoFitAllActive
+                    ? "Restore Column Widths — return every column to the width it had before fitting"
+                    : "Fit All Columns — resize every column so its contents are visible without clipping"
+            ) {
+                tabState.commitEditIfNeeded()
+                tabState.toggleAutoFitAllColumns()
+            }
+
+            Spacer()
+        }
+        .padding(.horizontal, 8)
+        .frame(height: ContentView.barHeight)
+    }
+}
+
+/// An icon button that shows a highlighted background while its toggle state is on,
+/// and a light border while it is off.
+private struct ToolbarToggleButton: View {
+    let systemImage: String
+    let isOn: Bool
+    let help: String
+    let action: () -> Void
+
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 13))
+                .foregroundStyle(isOn ? Color.accentColor : .secondary)
+                .frame(width: 29, height: 22)
+                .background(
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(isOn ? Color.accentColor.opacity(0.15) : (isHovering ? Color.gray.opacity(0.15) : Color.clear))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 4)
+                        .strokeBorder(isOn ? Color.clear : Color.gray.opacity(0.3), lineWidth: 0.5)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovering = $0 }
+        .overlay(ToolTipView(text: help))
+    }
+}
+
+/// Shows an AppKit tooltip after the usual hover delay. Used instead of `.help` because
+/// SwiftUI's tooltip can be reset by the hover-driven re-render of the button.
+private struct ToolTipView: NSViewRepresentable {
+    let text: String
+
+    func makeNSView(context: Context) -> NSView {
+        let view = PassthroughView()
+        view.toolTip = text
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        nsView.toolTip = text
+    }
+
+    /// Lets clicks reach the button underneath while still registering the tooltip area.
+    private final class PassthroughView: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
     }
 }
 
