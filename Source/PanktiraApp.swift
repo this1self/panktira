@@ -5,9 +5,21 @@
 
 import SwiftUI
 
+/// Owns the app state so quitting can run the same unsaved-changes checks as closing
+/// the window. `windowShouldClose` isn't called when the app terminates.
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    let appState = AppState()
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        appState.confirmClosingAllTabs() ? .terminateNow : .terminateCancel
+    }
+}
+
 @main
 struct PanktiraApp: App {
-    @State private var appState = AppState()
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+
+    private var appState: AppState { appDelegate.appState }
 
     init() {
         // Disable the macOS native window tab bar — we use our own tab system.
@@ -105,51 +117,42 @@ struct PanktiraApp: App {
 
             // Undo / Redo
             CommandGroup(replacing: .undoRedo) {
+                // Text fields get their own undo; the spreadsheet's applies otherwise.
                 Button {
-                    appState.activeTab.document.undo()
+                    appState.undo()
                 } label: {
                     Label("Undo", systemImage: "arrow.uturn.backward")
                 }
                 .keyboardShortcut("z", modifiers: .command)
-                .disabled(!appState.activeTab.document.canUndo)
+                .disabled(!appState.canUndo)
 
                 Button {
-                    appState.activeTab.document.redo()
+                    appState.redo()
                 } label: {
                     Label("Redo", systemImage: "arrow.uturn.forward")
                 }
                 .keyboardShortcut("z", modifiers: [.command, .shift])
-                .disabled(!appState.activeTab.document.canRedo)
+                .disabled(!appState.canRedo)
             }
 
             // Cut / Copy / Paste
             CommandGroup(replacing: .pasteboard) {
                 Button {
-                    NSApp.sendAction(#selector(NSText.cut(_:)), to: nil, from: nil)
+                    appState.cut()
                 } label: {
                     Label("Cut", systemImage: "scissors")
                 }
                 .keyboardShortcut("x", modifiers: .command)
 
                 Button {
-                    if let responder = NSApp.keyWindow?.firstResponder,
-                       responder is NSTextView {
-                        NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: nil)
-                    } else {
-                        appState.activeTab.copySelection()
-                    }
+                    appState.copy()
                 } label: {
                     Label("Copy", systemImage: "doc.on.doc")
                 }
                 .keyboardShortcut("c", modifiers: .command)
 
                 Button {
-                    if let responder = NSApp.keyWindow?.firstResponder,
-                       responder is NSTextView {
-                        NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: nil)
-                    } else {
-                        appState.activeTab.pasteFromPasteboard()
-                    }
+                    appState.paste()
                 } label: {
                     Label("Paste", systemImage: "doc.on.clipboard")
                 }
@@ -164,12 +167,7 @@ struct PanktiraApp: App {
                 .disabled(appState.activeTab.selection == nil)
 
                 Button {
-                    if let responder = NSApp.keyWindow?.firstResponder,
-                       responder is NSTextView {
-                        NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: nil)
-                    } else {
-                        appState.activeTab.selectAll()
-                    }
+                    appState.selectAll()
                 } label: {
                     Label("Select All", systemImage: "selection.pin.in.out")
                 }
@@ -208,8 +206,6 @@ struct PanktiraApp: App {
                     .keyboardShortcut(KeyEquivalent.downArrow, modifiers: [.control, .option])
                 }
 
-                Divider()
-
                 Section("Column") {
                     Button {
                         appState.activeTab.insertColumnBefore()
@@ -239,8 +235,6 @@ struct PanktiraApp: App {
                     }
                     .keyboardShortcut(KeyEquivalent.rightArrow, modifiers: [.control, .option])
                 }
-
-                Divider()
 
                 Section("Delete") {
                     Button {
@@ -341,7 +335,7 @@ struct PanktiraApp: App {
                 }
                 .keyboardShortcut("[", modifiers: [.command, .shift])
 
-                Divider()
+                CellNavigationMenuSections(appState: appState)
             }
 
             // Remove system "Show All Tabs" / "Hide Tab Bar" from View menu

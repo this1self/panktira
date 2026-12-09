@@ -15,212 +15,248 @@ struct CellPosition: Equatable, Hashable {
 struct CellNavigationRequest: Equatable {
     let id = UUID()
     let position: CellPosition
+    var axes: Axis.Set = [.horizontal, .vertical]
+    var bottomClearance: CGFloat = 20
+}
+
+/// Computes the minimum scroll needed to reveal a cell, preserving unrequested axes.
+enum CellScrollLayout {
+    static func visibleRows(in rect: CGRect, rowCount: Int, cellHeight: CGFloat) -> Range<Int> {
+        guard rowCount > 0, cellHeight > 0 else { return 0..<0 }
+        // Overscan avoids blank edges while the viewport advances to the next frame.
+        let lower = max(0, min(rowCount, Int(floor(rect.minY / cellHeight)) - 8))
+        let upper = max(lower, min(rowCount, Int(ceil(rect.maxY / cellHeight)) + 8))
+        return lower..<upper
+    }
+
+    static func targetOffset(
+        cellFrame: CGRect,
+        visibleRect: CGRect,
+        pinnedHeaderHeight: CGFloat,
+        pinnedLeadingWidth: CGFloat = 0,
+        bottomClearance: CGFloat = 20,
+        isHeader: Bool,
+        axes: Axis.Set
+    ) -> CGPoint {
+        var offset = visibleRect.origin
+        if axes.contains(.horizontal) {
+            if cellFrame.minX < visibleRect.minX + pinnedLeadingWidth
+                || cellFrame.width > visibleRect.width - pinnedLeadingWidth {
+                offset.x = cellFrame.minX - pinnedLeadingWidth
+            } else if cellFrame.maxX > visibleRect.maxX {
+                offset.x = cellFrame.maxX - visibleRect.width
+            }
+        }
+        if axes.contains(.vertical) {
+            if isHeader {
+                offset.y = 0
+            } else if cellFrame.minY < visibleRect.minY + pinnedHeaderHeight {
+                offset.y = cellFrame.minY - pinnedHeaderHeight
+            } else if cellFrame.maxY > visibleRect.maxY - bottomClearance {
+                offset.y = cellFrame.maxY + bottomClearance - visibleRect.height
+            }
+        }
+        return CGPoint(x: max(0, offset.x), y: max(0, offset.y))
+    }
 }
 
 // MARK: - SpreadsheetView
 
+/// Values the grid's cells read, captured once per render instead of being looked up
+/// on the observable tab state for every visible cell.
+private struct GridSnapshot {
+    let selection: CellRange?
+    let extraSelections: [CellRange]
+    let editingCell: CellPosition?
+    let highlightedCells: Set<CellPosition>
+    let highlightedRows: Set<Int>
+    let focusedSearchCell: CellPosition?
+    let cellHeight: CGFloat
+    let rowNumberWidth: CGFloat
+    let bodyFontSize: CGFloat
+    let captionFontSize: CGFloat
+
+    func isCellSelected(row: Int, column: Int) -> Bool {
+        if selection?.contains(row: row, column: column) == true { return true }
+        return extraSelections.contains { $0.contains(row: row, column: column) }
+    }
+
+    func isRowSelected(_ row: Int) -> Bool {
+        if selection?.containsRow(row) == true { return true }
+        return extraSelections.contains { $0.containsRow(row) }
+    }
+
+    func isColumnSelected(_ column: Int) -> Bool {
+        if selection?.containsColumn(column) == true { return true }
+        return extraSelections.contains { $0.containsColumn(column) }
+    }
+
+    func isAnchor(row: Int, column: Int) -> Bool {
+        selection.map { $0.anchorRow == row && $0.anchorColumn == column } ?? false
+    }
+}
+
 struct SpreadsheetView: View {
-    @Bindable var document: CSVDocument
-    var highlightedCells: Set<CellPosition>
-    var highlightedRows: Set<Int>
-    var focusedSearchCell: CellPosition?
-    var navigationRequest: CellNavigationRequest?
-    @Binding var selection: CellRange?
-    @Binding var extraSelections: Set<CellPosition>
-    @Binding var isEditing: Bool
-    @Binding var editText: String
-    @Binding var columnWidths: [CGFloat]
-    var cellHeight: CGFloat
-    var rowNumberWidth: CGFloat
-    var bodyFontSize: CGFloat
-    var captionFontSize: CGFloat
-    var zoomLevel: CGFloat
-    var onCommitEdit: () -> Void
-    var onCancelEdit: () -> Void
-    var onBeginEditing: () -> Void
-    var onToggleCellSelection: (Int, Int) -> Void
+    @Bindable var tabState: TabState
 
     /// Tracks in-progress resize for the vertical indicator line.
     @State private var resizingColumn: Int? = nil
     @State private var resizingPreviewWidth: CGFloat = 0
 
-    /// Columns that have been auto-fitted; double-clicking again resets to default.
-    @State private var autoFittedColumns: Set<Int> = []
+    @State private var viewport = SpreadsheetViewport()
+    @State private var visibleRange = SpreadsheetVisibleRange()
+    @State private var columnLayoutCache = SpreadsheetColumnLayoutCache()
 
-    private func widthForColumn(_ index: Int) -> CGFloat {
-        guard index >= 0, index < columnWidths.count else { return TabState.defaultColumnWidth * zoomLevel }
-        return columnWidths[index] * zoomLevel
+    /// The document generation this view was built for; a replaced document must not
+    /// receive the old document's scroll position when this view goes away.
+    @State private var shownGeneration: Int?
+
+    private var document: CSVDocument { tabState.document }
+    private var cellHeight: CGFloat { tabState.scaledCellHeight }
+    private var rowNumberWidth: CGFloat { tabState.scaledRowNumberWidth }
+    private var gridHeight: CGFloat { CGFloat(document.rowCount) * cellHeight }
+
+    private var snapshot: GridSnapshot {
+        GridSnapshot(
+            selection: tabState.selection,
+            extraSelections: tabState.extraSelections,
+            editingCell: tabState.editingCell,
+            highlightedCells: tabState.highlightedCells,
+            highlightedRows: tabState.highlightedRows,
+            focusedSearchCell: tabState.focusedSearchCell,
+            cellHeight: tabState.scaledCellHeight,
+            rowNumberWidth: tabState.scaledRowNumberWidth,
+            bodyFontSize: tabState.scaledBodyFontSize,
+            captionFontSize: tabState.scaledCaptionFontSize
+        )
     }
 
     /// X position of the resize indicator line (leading edge of scroll content).
-    private var resizeIndicatorX: CGFloat? {
+    private func resizeIndicatorX(in layout: SpreadsheetColumnLayout) -> CGFloat? {
         guard let col = resizingColumn else { return nil }
-        var x = rowNumberWidth
-        for i in 0..<col {
-            x += widthForColumn(i)
-        }
-        x += resizingPreviewWidth
-        return x
+        guard layout.origins.indices.contains(col) else { return nil }
+        return layout.origins[col] + resizingPreviewWidth
     }
 
-    /// Whether a cell is selected (in range or extras).
-    private func isCellSelected(row: Int, column: Int) -> Bool {
-        if selection?.contains(row: row, column: column) == true { return true }
-        return extraSelections.contains(CellPosition(row: row, column: column))
-    }
-
-    /// The cell currently being edited (derived from selection + isEditing).
-    private var editingCell: CellPosition? {
-        guard isEditing, let sel = selection else { return nil }
-        return CellPosition(row: sel.anchorRow, column: sel.anchorColumn)
-    }
-
-    /// Handle double-click on the column resize handle: toggle auto-fit / default.
-    private func handleAutoFit(for colIndex: Int) {
-        while columnWidths.count <= colIndex {
-            columnWidths.append(TabState.defaultColumnWidth)
-        }
-
-        if autoFittedColumns.contains(colIndex) {
-            // Reset to default
-            columnWidths[colIndex] = TabState.defaultColumnWidth
-            autoFittedColumns.remove(colIndex)
-        } else {
-            // Auto-fit to content
-            columnWidths[colIndex] = TabState.autoFitWidth(for: colIndex, in: document)
-            autoFittedColumns.insert(colIndex)
-        }
-    }
-
-    private func scroll(to cell: CellPosition, using proxy: ScrollViewProxy) {
-        // Materialize the lazy row first, then reveal the exact cell on the next layout pass.
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
-            proxy.scrollTo(cell.row)
-        }
-        DispatchQueue.main.async {
-            withAnimation(.easeInOut(duration: 0.3)) {
-                proxy.scrollTo(cell, anchor: .center)
-            }
-        }
+    private static func leadingOffset(of columns: Range<Int>, in layout: SpreadsheetColumnLayout) -> CGFloat {
+        columns.isEmpty ? 0 : layout.origins[columns.lowerBound]
     }
 
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView([.horizontal, .vertical]) {
-                ZStack(alignment: .topLeading) {
-                    LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
-                        Section {
-                            ForEach(Array(0..<document.rowCount), id: \.self) { rowIndex in
-                                dataRow(rowIndex)
-                                    .id(rowIndex)
-                            }
-                        } header: {
-                            headerSection
-                        }
-                    }
-                    .padding(.bottom, 20)
-                    .padding(.trailing, 20)
-
-                    // Vertical resize indicator line
-                    if let indicatorX = resizeIndicatorX {
-                        Rectangle()
-                            .fill(Color.accentColor)
-                            .frame(width: 1.5)
-                            .offset(x: indicatorX)
-                            .allowsHitTesting(false)
+        // Compares the full widths array, so it's read once per body pass and passed down.
+        let layout = columnLayoutCache.layout(
+            widths: tabState.columnWidths, count: document.columnCount, zoom: tabState.zoomLevel
+        )
+        let columnCount = layout.widths.count
+        let grid = snapshot
+        SpreadsheetScrollView(
+            cells: VisibleRangeReader(range: visibleRange, rowCount: document.rowCount, columnCount: columnCount) { rows, columns in
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(rows, id: \.self) { row in
+                        dataRow(row, columns: columns, layout: layout, grid: grid)
+                            .frame(height: grid.cellHeight)
                     }
                 }
+                .offset(x: Self.leadingOffset(of: columns, in: layout), y: CGFloat(rows.lowerBound) * grid.cellHeight)
             }
-            .onChange(of: focusedSearchCell) { _, newValue in
-                guard let cell = newValue else { return }
-                scroll(to: cell, using: proxy)
+            .frame(width: layout.totalWidth + 20, height: gridHeight + 20, alignment: .topLeading),
+            header: VisibleRangeReader(range: visibleRange, rowCount: document.rowCount, columnCount: columnCount) { _, columns in
+                headerSection(columns: columns, layout: layout, grid: grid)
+                    .offset(x: Self.leadingOffset(of: columns, in: layout))
             }
-            .onChange(of: navigationRequest) { _, request in
-                guard let request else { return }
-                scroll(to: request.position, using: proxy)
+            .frame(width: layout.totalWidth + 20, height: 2 * cellHeight, alignment: .topLeading),
+            gutter: VisibleRangeReader(range: visibleRange, rowCount: document.rowCount, columnCount: columnCount) { rows, _ in
+                VStack(spacing: 0) {
+                    ForEach(rows, id: \.self) { row in
+                        rowNumber(row, grid: grid)
+                    }
+                }
+                .offset(y: CGFloat(rows.lowerBound) * grid.cellHeight)
             }
+            .frame(width: rowNumberWidth, height: gridHeight + 20, alignment: .topLeading),
+            corner: VStack(spacing: 0) {
+                CornerCell(width: rowNumberWidth, height: cellHeight)
+                RowNumberCell(number: 0, isSelected: false, width: rowNumberWidth,
+                              height: cellHeight, fontSize: grid.captionFontSize)
+            },
+            columns: layout,
+            rowCount: document.rowCount,
+            rowHeight: cellHeight,
+            gutterWidth: rowNumberWidth,
+            guideX: resizeIndicatorX(in: layout),
+            savedOffset: tabState.viewportOffset,
+            viewport: viewport,
+            visibleRange: visibleRange
+        )
+        .onAppear {
+            shownGeneration = tabState.contentGeneration
+            // Seed the range from the saved offset so a freshly shown tab draws its
+            // rows on the first frame instead of waiting for native layout.
+            let size = NSScreen.main?.visibleFrame.size ?? CGSize(width: 1600, height: 1200)
+            let rect = CGRect(origin: tabState.viewportOffset, size: size)
+            visibleRange.update(
+                rows: CellScrollLayout.visibleRows(in: rect, rowCount: document.rowCount, cellHeight: cellHeight),
+                columns: layout.visibleColumns(in: rect)
+            )
+        }
+        .onDisappear {
+            let rect = viewport.visibleRect
+            guard shownGeneration == tabState.contentGeneration, rect.width > 0, rect.height > 0 else { return }
+            tabState.viewportOffset = CGPoint(x: max(0, rect.minX), y: max(0, rect.minY))
+        }
+        .onChange(of: tabState.navigationRequest, initial: true) { _, request in
+            guard let request else { return }
+            viewport.request(request)
+            // A consumed request must not replay when this tab reappears.
+            tabState.navigationRequest = nil
         }
     }
 
     // MARK: - Header Section
 
-    private var headerSection: some View {
-        VStack(spacing: 0) {
+    /// Draws only the visible columns; the caller offsets the section to the first one.
+    private func headerSection(columns: Range<Int>, layout: SpreadsheetColumnLayout, grid: GridSnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 0) {
-                CornerCell(width: rowNumberWidth, height: cellHeight)
-
-                ForEach(Array(0..<document.columnCount), id: \.self) { colIndex in
+                ForEach(columns, id: \.self) { colIndex in
                     ColumnLetterCell(
                         index: colIndex,
-                        isSelected: (selection?.containsColumn(colIndex) ?? false) || extraSelections.contains(where: { $0.column == colIndex }),
-                        width: widthForColumn(colIndex),
-                        height: cellHeight,
-                        fontSize: captionFontSize,
+                        isSelected: grid.isColumnSelected(colIndex),
+                        width: layout.widths[colIndex],
+                        height: grid.cellHeight,
+                        fontSize: grid.captionFontSize,
                         sortOrder: document.sortOrder(for: colIndex),
-                        onCycleSort: {
-                            if isEditing { onCommitEdit() }
-                            document.cycleSort(for: colIndex)
-                        }
+                        onCycleSort: { tabState.cycleSort(for: colIndex) }
                     )
                     .overlay(alignment: .trailing) {
                         ColumnResizeHandle(
-                            height: cellHeight,
-                            currentWidth: widthForColumn(colIndex),
-                            minimumWidth: TabState.minimumColumnWidth * zoomLevel,
+                            height: grid.cellHeight,
+                            currentWidth: layout.widths[colIndex],
+                            minimumWidth: tabState.scaledMinimumColumnWidth,
                             onResizeChanged: { previewWidth in
                                 resizingColumn = colIndex
                                 resizingPreviewWidth = previewWidth
                             },
                             onResizeEnded: { finalWidth in
-                                // Ensure the array is large enough
-                                while columnWidths.count <= colIndex {
-                                    columnWidths.append(TabState.defaultColumnWidth)
-                                }
-                                // Store as base width (divide out zoom)
-                                columnWidths[colIndex] = finalWidth / zoomLevel
+                                // Stored as a base width, with zoom divided out.
+                                tabState.setWidth(finalWidth / tabState.zoomLevel, forColumn: colIndex)
                                 resizingColumn = nil
-                                // Manual drag clears auto-fit state
-                                autoFittedColumns.remove(colIndex)
                             },
                             onDoubleClick: {
-                                handleAutoFit(for: colIndex)
+                                tabState.toggleAutoFit(column: colIndex)
                             }
                         )
                     }
                     .contentShape(Rectangle())
                     .onTapGesture {
-                        let shiftHeld = NSEvent.modifierFlags.contains(.shift)
-                        if shiftHeld, let sel = selection {
-                            extraSelections.removeAll()
-                            selection = CellRange(
-                                anchorRow: sel.anchorRow,
-                                anchorColumn: sel.anchorColumn,
-                                extentRow: document.rowCount - 1,
-                                extentColumn: colIndex
-                            )
-                        } else {
-                            // Select entire column
-                            extraSelections.removeAll()
-                            selection = CellRange(
-                                anchorRow: -1,
-                                anchorColumn: colIndex,
-                                extentRow: document.rowCount - 1,
-                                extentColumn: colIndex
-                            )
-                        }
+                        tabState.selectColumn(colIndex, extending: NSEvent.modifierFlags.contains(.shift))
                     }
                 }
             }
 
             HStack(spacing: 0) {
-                RowNumberCell(number: nil, isSelected: false, width: rowNumberWidth, height: cellHeight, fontSize: captionFontSize)
-
-                ForEach(Array(0..<document.columnCount), id: \.self) { colIndex in
-                    let pos = CellPosition(row: -1, column: colIndex)
-                    headerCellView(column: colIndex, position: pos)
-                        .id(pos)
+                ForEach(columns, id: \.self) { colIndex in
+                    headerCellView(column: colIndex, width: layout.widths[colIndex], grid: grid)
                 }
             }
         }
@@ -228,57 +264,40 @@ struct SpreadsheetView: View {
 
     // MARK: - Data Row
 
-    private func dataRow(_ rowIndex: Int) -> some View {
+    /// Draws only the visible columns; the caller offsets the row to the first one.
+    private func dataRow(_ rowIndex: Int, columns: Range<Int>, layout: SpreadsheetColumnLayout, grid: GridSnapshot) -> some View {
         HStack(spacing: 0) {
-            RowNumberCell(
-                number: rowIndex + 1,
-                isSelected: (selection?.containsRow(rowIndex) ?? false) || extraSelections.contains(where: { $0.row == rowIndex }),
-                isInMatchedRow: highlightedRows.contains(rowIndex),
-                width: rowNumberWidth,
-                height: cellHeight,
-                fontSize: captionFontSize
-            )
-            .contentShape(Rectangle())
-            .onTapGesture {
-                if isEditing { onCommitEdit() }
-                let shiftHeld = NSEvent.modifierFlags.contains(.shift)
-                if shiftHeld, let sel = selection {
-                    extraSelections.removeAll()
-                    selection = CellRange(
-                        anchorRow: sel.anchorRow,
-                        anchorColumn: 0,
-                        extentRow: rowIndex,
-                        extentColumn: document.columnCount - 1
-                    )
-                } else {
-                    // Select entire row
-                    extraSelections.removeAll()
-                    selection = CellRange(
-                        anchorRow: rowIndex,
-                        anchorColumn: 0,
-                        extentRow: rowIndex,
-                        extentColumn: document.columnCount - 1
-                    )
-                }
+            ForEach(columns, id: \.self) { colIndex in
+                dataCellView(row: rowIndex, column: colIndex, width: layout.widths[colIndex], grid: grid)
             }
+        }
+    }
 
-            ForEach(Array(0..<document.columnCount), id: \.self) { colIndex in
-                let pos = CellPosition(row: rowIndex, column: colIndex)
-                dataCellView(row: rowIndex, column: colIndex, position: pos)
-                    .id(pos)
-            }
+    private func rowNumber(_ rowIndex: Int, grid: GridSnapshot) -> some View {
+        RowNumberCell(
+            number: rowIndex + 1,
+            isSelected: grid.isRowSelected(rowIndex),
+            isInMatchedRow: grid.highlightedRows.contains(rowIndex),
+            width: grid.rowNumberWidth,
+            height: grid.cellHeight,
+            fontSize: grid.captionFontSize
+        )
+        .background(Color(nsColor: .windowBackgroundColor))
+        .contentShape(Rectangle())
+        .onTapGesture {
+            tabState.selectRow(rowIndex, extending: NSEvent.modifierFlags.contains(.shift))
         }
     }
 
     // MARK: - Header Cell
 
-    private func headerCellView(column: Int, position: CellPosition) -> some View {
-        let isHighlighted = highlightedCells.contains(position)
-        let isFocused = focusedSearchCell == position
-        let isCellEditing = editingCell == position
-        let value = document.headerValue(column: column)
-        let isSelected = isCellSelected(row: -1, column: column)
-        let isAnchor = selection.map { $0.anchorRow == -1 && $0.anchorColumn == column } ?? false
+    private func headerCellView(column: Int, width: CGFloat, grid: GridSnapshot) -> some View {
+        let position = CellPosition(row: -1, column: column)
+        let isHighlighted = grid.highlightedCells.contains(position)
+        let isFocused = grid.focusedSearchCell == position
+        let isCellEditing = grid.editingCell == position
+        let isSelected = grid.isCellSelected(row: -1, column: column)
+        let isAnchor = grid.isAnchor(row: -1, column: column)
 
         return ZStack {
             Rectangle()
@@ -291,21 +310,21 @@ struct SpreadsheetView: View {
                 .background(.bar)
 
             if isCellEditing {
-                TextField("", text: $editText)
+                TextField("", text: $tabState.editText)
                     .textFieldStyle(.plain)
-                    .font(.system(size: bodyFontSize, weight: .semibold))
+                    .font(.system(size: grid.bodyFontSize, weight: .semibold))
                     .padding(.horizontal, 4)
-                    .onSubmit { onCommitEdit() }
-                    .onExitCommand { onCancelEdit() }
+                    .onSubmit { tabState.commitEdit() }
+                    .onExitCommand { tabState.cancelEdit() }
             } else {
-                Text(value)
-                    .font(.system(size: bodyFontSize, weight: .semibold))
+                Text(document.headerValue(column: column))
+                    .font(.system(size: grid.bodyFontSize, weight: .semibold))
                     .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 4)
             }
         }
-        .frame(width: widthForColumn(column), height: cellHeight)
+        .frame(width: width, height: grid.cellHeight)
         .border(isFocused ? Color.accentColor : (isAnchor ? Color.accentColor.opacity(0.6) : Color.gray.opacity(0.2)), width: isFocused ? 2 : (isAnchor ? 1.5 : 0.5))
         .overlay {
             if isFocused {
@@ -316,101 +335,64 @@ struct SpreadsheetView: View {
         }
         .contentShape(Rectangle())
         .onTapGesture {
-            let modifiers = NSEvent.modifierFlags
-            let shiftHeld = modifiers.contains(.shift)
-            let cmdHeld = modifiers.contains(.command)
-
-            if isEditing { onCommitEdit() }
-
-            if cmdHeld {
-                onToggleCellSelection(-1, column)
-            } else if shiftHeld, selection != nil {
-                extraSelections.removeAll()
-                selection = CellRange(
-                    anchorRow: selection!.anchorRow,
-                    anchorColumn: selection!.anchorColumn,
-                    extentRow: -1,
-                    extentColumn: column
-                )
-            } else {
-                let wasSelected = selection.map { $0.anchorRow == -1 && $0.anchorColumn == column && $0.isSingleCell } ?? false
-                    && extraSelections.isEmpty
-                extraSelections.removeAll()
-                selection = .single(row: -1, column: column)
-                if wasSelected && !isEditing {
-                    onBeginEditing()
-                }
-            }
+            tabState.clickCell(row: -1, column: column, modifiers: NSEvent.modifierFlags)
         }
     }
 
     // MARK: - Data Cell
 
-    private func dataCellView(row: Int, column: Int, position: CellPosition) -> some View {
-        let isCellEditing = editingCell == position
-        let value = document.cellValue(row: row, column: column)
-        let colWidth = widthForColumn(column)
-
-        let isSelected = isCellSelected(row: row, column: column)
-        let isAnchor = selection.map { $0.anchorRow == row && $0.anchorColumn == column } ?? false
+    private func dataCellView(row: Int, column: Int, width colWidth: CGFloat, grid: GridSnapshot) -> some View {
+        let position = CellPosition(row: row, column: column)
+        let isCellEditing = grid.editingCell == position
 
         let visualState = DataCellView.VisualState(
-            isHighlighted: highlightedCells.contains(position),
-            isFocused: focusedSearchCell == position,
-            isInMatchedRow: highlightedRows.contains(row),
-            isInSelection: isSelected,
-            isAnchor: isAnchor
+            isHighlighted: grid.highlightedCells.contains(position),
+            isFocused: grid.focusedSearchCell == position,
+            isInMatchedRow: grid.highlightedRows.contains(row),
+            isInSelection: grid.isCellSelected(row: row, column: column),
+            isAnchor: grid.isAnchor(row: row, column: column)
         )
 
         return ZStack {
             DataCellView(
-                value: value,
+                value: document.cellValue(row: row, column: column),
                 state: visualState,
                 width: colWidth,
-                height: cellHeight,
-                fontSize: bodyFontSize
+                height: grid.cellHeight,
+                fontSize: grid.bodyFontSize
             )
 
             if isCellEditing {
-                TextField("", text: $editText)
+                TextField("", text: $tabState.editText)
                     .textFieldStyle(.plain)
-                    .font(.system(size: bodyFontSize))
+                    .font(.system(size: grid.bodyFontSize))
                     .padding(.horizontal, 4)
-                    .frame(width: colWidth, height: cellHeight)
+                    .frame(width: colWidth, height: grid.cellHeight)
                     .background(Color(nsColor: .controlBackgroundColor))
-                    .onSubmit { onCommitEdit() }
-                    .onExitCommand { onCancelEdit() }
+                    .onSubmit { tabState.commitEdit() }
+                    .onExitCommand { tabState.cancelEdit() }
             }
         }
-        .frame(width: colWidth, height: cellHeight)
+        .frame(width: colWidth, height: grid.cellHeight)
         .contentShape(Rectangle())
         .onTapGesture {
-            let modifiers = NSEvent.modifierFlags
-            let shiftHeld = modifiers.contains(.shift)
-            let cmdHeld = modifiers.contains(.command)
-
-            if isEditing { onCommitEdit() }
-
-            if cmdHeld {
-                onToggleCellSelection(row, column)
-            } else if shiftHeld, selection != nil {
-                extraSelections.removeAll()
-                selection = CellRange(
-                    anchorRow: selection!.anchorRow,
-                    anchorColumn: selection!.anchorColumn,
-                    extentRow: row,
-                    extentColumn: column
-                )
-            } else {
-                let wasAnchor = selection.map { $0.anchorRow == row && $0.anchorColumn == column && $0.isSingleCell } ?? false
-                    && extraSelections.isEmpty
-                extraSelections.removeAll()
-                selection = .single(row: row, column: column)
-                if wasAnchor && !isEditing {
-                    onBeginEditing()
-                }
-            }
+            tabState.clickCell(row: row, column: column, modifiers: NSEvent.modifierFlags)
         }
+    }
+}
+
+// MARK: - VisibleRangeReader
+
+/// Reads the visible range in its own body, so scrolling invalidates only this view
+/// and not the SpreadsheetView that hosts it.
+private struct VisibleRangeReader<Content: View>: View {
+    let range: SpreadsheetVisibleRange
+    let rowCount: Int
+    let columnCount: Int
+    @ViewBuilder let content: (Range<Int>, Range<Int>) -> Content
+
+    var body: some View {
+        content(range.rows.clamped(to: 0..<rowCount), range.columns.clamped(to: 0..<columnCount))
     }
 }
 
@@ -658,5 +640,3 @@ enum CellBackgroundResolver {
         return Color.clear
     }
 }
-
-

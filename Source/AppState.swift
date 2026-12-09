@@ -48,23 +48,123 @@ struct CellRange: Equatable {
     static func single(row: Int, column: Int) -> CellRange {
         CellRange(anchorRow: row, anchorColumn: column, extentRow: row, extentColumn: column)
     }
+
+    /// A range spanning the given bounds, anchored at the top-left corner.
+    static func spanning(rows: ClosedRange<Int>, columns: ClosedRange<Int>) -> CellRange {
+        CellRange(anchorRow: rows.lowerBound, anchorColumn: columns.lowerBound,
+                  extentRow: rows.upperBound, extentColumn: columns.upperBound)
+    }
+
+    /// This range with one cell removed, as at most four rectangles.
+    func subtracting(row: Int, column: Int) -> [CellRange] {
+        guard contains(row: row, column: column) else { return [self] }
+        var pieces: [CellRange] = []
+        if minRow < row {
+            pieces.append(.spanning(rows: minRow...(row - 1), columns: minColumn...maxColumn))
+        }
+        if row < maxRow {
+            pieces.append(.spanning(rows: (row + 1)...maxRow, columns: minColumn...maxColumn))
+        }
+        if minColumn < column {
+            pieces.append(.spanning(rows: row...row, columns: minColumn...(column - 1)))
+        }
+        if column < maxColumn {
+            pieces.append(.spanning(rows: row...row, columns: (column + 1)...maxColumn))
+        }
+        return pieces
+    }
+
+    /// The part of this range inside a document's bounds (row -1 is the header), or nil
+    /// if none of it is. The anchor moves inside the bounds when it falls outside.
+    func clamped(rowCount: Int, columnCount: Int) -> CellRange? {
+        let lowRow = max(-1, minRow), highRow = min(maxRow, rowCount - 1)
+        let lowColumn = max(0, minColumn), highColumn = min(maxColumn, columnCount - 1)
+        guard lowRow <= highRow, lowColumn <= highColumn else { return nil }
+        return clampingCorners(rows: lowRow...highRow, columns: lowColumn...highColumn)
+    }
+
+    /// This range with each corner moved to the nearest cell inside a document's bounds,
+    /// or nil if the document has no columns.
+    func pinned(rowCount: Int, columnCount: Int) -> CellRange? {
+        guard columnCount > 0 else { return nil }
+        return clampingCorners(rows: -1...max(-1, rowCount - 1), columns: 0...(columnCount - 1))
+    }
+
+    private func clampingCorners(rows: ClosedRange<Int>, columns: ClosedRange<Int>) -> CellRange {
+        func clamp(_ value: Int, _ range: ClosedRange<Int>) -> Int { min(max(value, range.lowerBound), range.upperBound) }
+        return CellRange(
+            anchorRow: clamp(anchorRow, rows), anchorColumn: clamp(anchorColumn, columns),
+            extentRow: clamp(extentRow, rows), extentColumn: clamp(extentColumn, columns)
+        )
+    }
+}
+
+extension RandomAccessCollection {
+    /// The index of the first element satisfying `predicate`, by binary search. The
+    /// collection must be partitioned: every failing element before every passing one.
+    func partitioningIndex(where predicate: (Element) -> Bool) -> Index {
+        var low = startIndex
+        var count = self.count
+        while count > 0 {
+            let half = count / 2
+            let middle = index(low, offsetBy: half)
+            if predicate(self[middle]) {
+                count = half
+            } else {
+                low = index(after: middle)
+                count -= half + 1
+            }
+        }
+        return low
+    }
+}
+
+extension NSPasteboard.PasteboardType {
+    /// Exact cell values for copies within Panktira, so they paste back unchanged
+    /// rather than being re-split as CSV/TSV text.
+    static let panktiraCells = NSPasteboard.PasteboardType("earth.pgr.panktira.cells")
 }
 
 // MARK: - TabState
 
 /// Holds all state that is unique to a single tab: its document, selection,
-/// editing state, find/replace, zoom, and column widths.
+/// editing state, find/replace, zoom, column widths, and scroll position.
 @Observable
 final class TabState: Identifiable {
     let id = UUID()
 
     // MARK: - Document
 
-    var document = CSVDocument()
+    private(set) var document = CSVDocument()
+
+    /// Increases when the document is replaced, so the grid is rebuilt for it.
+    private(set) var contentGeneration = 0
+
+    /// Whether the tab holds an untitled, unmodified document that a newly opened
+    /// file can replace.
+    var isPristine: Bool {
+        document.fileURL == nil && !document.isModified && !isEditing
+    }
+
+    /// Replaces the document's contents and resets everything that described the old one.
+    func replaceDocument(with table: ParsedCSV, from url: URL?) {
+        cancelEdit()
+        document.load(table, from: url)
+        resetColumnWidths()
+        selectFirstCell()
+        viewportOffset = .zero
+        navigationRequest = nil
+        clearSearchResults()
+        refreshSearchIfNeeded()
+        contentGeneration += 1
+    }
 
     // MARK: - Zoom
 
     var zoomLevel: CGFloat = 1.0
+
+    /// Each tab owns its viewport independently of the active spreadsheet view.
+    var viewportOffset: CGPoint = .zero
 
     private static let zoomStep: CGFloat = 0.1
     private static let minZoom: CGFloat = 0.5
@@ -108,52 +208,78 @@ final class TabState: Identifiable {
     static let defaultColumnWidth: CGFloat = 120
     static let minimumColumnWidth: CGFloat = 40
 
-    var columnWidths: [CGFloat] = []
+    /// Base (unzoomed) widths keyed by the document's stable column IDs, so widths
+    /// follow their columns through inserts, deletes, moves, and undo. Columns
+    /// without an entry use the default width.
+    private var columnWidthsByID: [Int: CGFloat] = [:]
 
-    func widthForColumn(_ index: Int) -> CGFloat {
-        guard index >= 0, index < columnWidths.count else { return Self.defaultColumnWidth }
-        return columnWidths[index]
+    /// Base widths in current column order.
+    var columnWidths: [CGFloat] {
+        document.columnIDs.map { columnWidthsByID[$0] ?? Self.defaultColumnWidth }
     }
 
-    /// Ensure columnWidths array matches the document's column count.
-    func syncColumnWidths() {
-        let count = document.columnCount
-        while columnWidths.count < count {
-            columnWidths.append(Self.defaultColumnWidth)
-        }
-        if columnWidths.count > count {
-            columnWidths = Array(columnWidths.prefix(count))
-        }
+    /// Sets a column's base width from a manual resize.
+    func setWidth(_ width: CGFloat, forColumn column: Int) {
+        guard let id = columnID(at: column) else { return }
+        columnWidthsByID[id] = max(Self.minimumColumnWidth, width)
+        autoFittedColumnIDs.remove(id)
     }
 
     /// Reset all column widths to default for the current document.
     func resetColumnWidths() {
-        columnWidths = Array(repeating: Self.defaultColumnWidth, count: document.columnCount)
+        columnWidthsByID = [:]
         widthsBeforeAutoFit = nil
+        autoFittedColumnIDs = []
     }
 
-    // MARK: - Auto-Fit All Columns
+    private func columnID(at column: Int) -> Int? {
+        document.columnIDs.indices.contains(column) ? document.columnIDs[column] : nil
+    }
+
+    // MARK: - Auto-Fit
 
     /// Column widths captured before "Auto-Fit All Columns" was turned on; nil when the toggle is off.
-    /// Kept in step with column insert/delete/move so restoring maps widths to the right columns.
-    private(set) var widthsBeforeAutoFit: [CGFloat]?
+    private var widthsBeforeAutoFit: [Int: CGFloat]?
+
+    /// Columns fitted by double-clicking their resize handle; a second double-click resets them.
+    private var autoFittedColumnIDs: Set<Int> = []
 
     var isAutoFitAllActive: Bool { widthsBeforeAutoFit != nil }
 
     /// Toggle between content-fitted widths for every column and the widths that were there before.
     func toggleAutoFitAllColumns() {
         if let saved = widthsBeforeAutoFit {
-            columnWidths = saved
+            columnWidthsByID = saved
             widthsBeforeAutoFit = nil
-            syncColumnWidths()
         } else {
-            syncColumnWidths()
-            widthsBeforeAutoFit = columnWidths
-            columnWidths = (0..<document.columnCount).map { Self.autoFitWidth(for: $0, in: document) }
+            widthsBeforeAutoFit = columnWidthsByID
+            for (column, id) in document.columnIDs.enumerated() {
+                columnWidthsByID[id] = Self.autoFitWidth(for: column, in: document)
+            }
+        }
+        autoFittedColumnIDs = []
+    }
+
+    /// Fits one column to its content, or returns it to the default width if it was fitted.
+    func toggleAutoFit(column: Int) {
+        guard let id = columnID(at: column) else { return }
+        if autoFittedColumnIDs.remove(id) != nil {
+            columnWidthsByID[id] = nil
+        } else {
+            columnWidthsByID[id] = Self.autoFitWidth(for: column, in: document)
+            autoFittedColumnIDs.insert(id)
         }
     }
 
+    /// Most candidates a column measurement will lay out; see `autoFitWidth`.
+    static let autoFitMeasurementLimit = 500
+
     /// Compute the optimal base width (unscaled) for a column by measuring its content.
+    ///
+    /// Laying out text is the expensive part, so only plausible candidates are measured:
+    /// distinct values whose UTF-8 length is at least a fifth of the longest value's.
+    /// The narrowest glyphs are more than a fifth as wide per byte as the widest, so a
+    /// shorter value can't render wider than the longest one.
     static func autoFitWidth(for colIndex: Int, in document: CSVDocument) -> CGFloat {
         let padding: CGFloat = 16 // horizontal padding inside cells
         let headerFont = NSFont.systemFont(ofSize: baseBodyFontSize, weight: .semibold)
@@ -161,15 +287,24 @@ final class TabState: Identifiable {
         let attrs = [NSAttributedString.Key.font: bodyFont]
         let headerAttrs = [NSAttributedString.Key.font: headerFont]
 
-        // Measure header
         let headerText = document.headerValue(column: colIndex) as NSString
         var maxWidth = headerText.size(withAttributes: headerAttrs).width
 
-        // Measure all data rows
-        for row in 0..<document.rowCount {
-            let cellText = document.cellValue(row: row, column: colIndex) as NSString
-            let w = cellText.size(withAttributes: attrs).width
-            if w > maxWidth { maxWidth = w }
+        var longest = 0
+        for row in document.rows where colIndex < row.count {
+            longest = max(longest, row[colIndex].utf8.count)
+        }
+        if longest > 0 {
+            var candidates = Set<String>()
+            for row in document.rows where colIndex < row.count && row[colIndex].utf8.count * 5 >= longest {
+                candidates.insert(row[colIndex])
+            }
+            let measured = candidates.count > autoFitMeasurementLimit
+                ? Array(candidates.sorted { $0.utf8.count > $1.utf8.count }.prefix(autoFitMeasurementLimit))
+                : Array(candidates)
+            for value in measured {
+                maxWidth = max(maxWidth, (value as NSString).size(withAttributes: attrs).width)
+            }
         }
 
         return max(minimumColumnWidth, ceil(maxWidth + padding))
@@ -177,68 +312,46 @@ final class TabState: Identifiable {
 
     // MARK: - Selection
 
-    /// The current cell selection range, or nil if nothing is selected.
+    /// The active selection range, or nil if nothing is selected. Its anchor is the
+    /// active cell for editing and navigation.
     var selection: CellRange? = nil
 
-    /// Additional disjoint cells selected via Cmd+click.
-    var extraSelections: Set<CellPosition> = []
+    /// Further disjoint ranges added with Cmd+click. Stored as ranges, so adding a
+    /// large selection never expands it into individual cells.
+    var extraSelections: [CellRange] = []
+
+    /// Every selected range, extras first and the active range last.
+    var allSelectedRanges: [CellRange] {
+        extraSelections + (selection.map { [$0] } ?? [])
+    }
 
     /// Whether a cell is selected (in the range or in extra selections).
     func isCellSelected(row: Int, column: Int) -> Bool {
         if selection?.contains(row: row, column: column) == true { return true }
-        return extraSelections.contains(CellPosition(row: row, column: column))
+        return extraSelections.contains { $0.contains(row: row, column: column) }
     }
 
     /// Whether a row has any selected cells.
     func isRowSelected(_ row: Int) -> Bool {
         if selection?.containsRow(row) == true { return true }
-        return extraSelections.contains(where: { $0.row == row })
+        return extraSelections.contains { $0.containsRow(row) }
     }
 
     /// Whether a column has any selected cells.
     func isColumnSelected(_ column: Int) -> Bool {
         if selection?.containsColumn(column) == true { return true }
-        return extraSelections.contains(where: { $0.column == column })
+        return extraSelections.contains { $0.containsColumn(column) }
     }
 
-    /// The anchor row of the current selection (backward-compat shim).
-    var selectedRow: Int? {
-        get { selection?.anchorRow }
-        set {
-            if let newValue {
-                if var sel = selection {
-                    sel.anchorRow = newValue
-                    sel.extentRow = newValue
-                    selection = sel
-                } else {
-                    selection = .single(row: newValue, column: 0)
-                }
-            } else {
-                selection = nil
-            }
-        }
-    }
+    /// The anchor row of the current selection.
+    var selectedRow: Int? { selection?.anchorRow }
 
-    /// The anchor column of the current selection (backward-compat shim).
-    var selectedColumn: Int? {
-        get { selection?.anchorColumn }
-        set {
-            if let newValue {
-                if var sel = selection {
-                    sel.anchorColumn = newValue
-                    sel.extentColumn = newValue
-                    selection = sel
-                } else {
-                    selection = .single(row: 0, column: newValue)
-                }
-            } else {
-                selection = nil
-            }
-        }
-    }
+    /// The anchor column of the current selection.
+    var selectedColumn: Int? { selection?.anchorColumn }
 
     /// Selects A1 when the document contains at least one data cell.
     func selectFirstCell() {
+        commitEditIfNeeded()
         if document.rowCount > 0, document.columnCount > 0 {
             selection = .single(row: 0, column: 0)
         } else {
@@ -249,43 +362,37 @@ final class TabState: Identifiable {
 
     /// Select a single cell, clearing any range and extra selections.
     func selectCell(row: Int, column: Int) {
+        commitEditIfNeeded()
         selection = .single(row: row, column: column)
         extraSelections.removeAll()
     }
 
-    /// Toggle a cell in/out of the extra selections (Cmd+click).
+    /// Replaces the selection with a range, committing any edit first.
+    func select(_ range: CellRange) {
+        commitEditIfNeeded()
+        selection = range
+        extraSelections.removeAll()
+    }
+
+    /// Toggle a cell in or out of the selection (Cmd+click). Adding keeps the current
+    /// ranges and makes the cell active; removing splits whichever ranges hold it.
     func toggleCellSelection(row: Int, column: Int) {
-        let pos = CellPosition(row: row, column: column)
-        if extraSelections.contains(pos) {
-            extraSelections.remove(pos)
-            // If we removed the anchor cell, just leave the range as-is
-        } else if selection?.contains(row: row, column: column) == true,
-                  selection?.isSingleCell == true {
-            // Cmd+clicking the only selected cell — deselect it
-            selection = nil
-            extraSelections.removeAll()
+        commitEditIfNeeded()
+        if isCellSelected(row: row, column: column) {
+            var remaining = allSelectedRanges.flatMap { $0.subtracting(row: row, column: column) }
+            selection = remaining.popLast()
+            extraSelections = remaining
         } else {
-            // If there's a current range, absorb it into extras first time
-            if let sel = selection {
-                // Flatten the current range into extras if not already done
-                if extraSelections.isEmpty && !sel.isSingleCell {
-                    for r in sel.minRow...sel.maxRow {
-                        for c in sel.minColumn...sel.maxColumn {
-                            extraSelections.insert(CellPosition(row: r, column: c))
-                        }
-                    }
-                } else if extraSelections.isEmpty {
-                    extraSelections.insert(CellPosition(row: sel.anchorRow, column: sel.anchorColumn))
-                }
+            if let selection {
+                extraSelections.append(selection)
             }
-            extraSelections.insert(pos)
-            // Move anchor to the newly toggled cell
             selection = .single(row: row, column: column)
         }
     }
 
     /// Extend the current selection range to include the given cell.
     func extendSelection(toRow row: Int, toColumn column: Int) {
+        commitEditIfNeeded()
         extraSelections.removeAll()
         if var sel = selection {
             sel.extentRow = row
@@ -299,16 +406,62 @@ final class TabState: Identifiable {
     /// Select all data cells.
     func selectAll() {
         guard document.rowCount > 0, document.columnCount > 0 else { return }
-        selection = CellRange(
-            anchorRow: 0,
-            anchorColumn: 0,
-            extentRow: document.rowCount - 1,
-            extentColumn: document.columnCount - 1
-        )
-        extraSelections.removeAll()
+        select(.spanning(rows: 0...(document.rowCount - 1), columns: 0...(document.columnCount - 1)))
     }
 
-    /// Selects a data cell from an A1-style address and returns its position when valid.
+    /// Clicking a column letter selects the column; Shift extends the selection to it.
+    func selectColumn(_ column: Int, extending: Bool) {
+        let lastRow = document.rowCount - 1
+        if extending, let sel = selection {
+            select(CellRange(anchorRow: sel.anchorRow, anchorColumn: sel.anchorColumn,
+                             extentRow: lastRow, extentColumn: column))
+        } else {
+            select(CellRange(anchorRow: -1, anchorColumn: column, extentRow: lastRow, extentColumn: column))
+        }
+    }
+
+    /// Clicking a row number selects the row; Shift extends the selection to it.
+    func selectRow(_ row: Int, extending: Bool) {
+        let lastColumn = document.columnCount - 1
+        if extending, let sel = selection {
+            select(CellRange(anchorRow: sel.anchorRow, anchorColumn: 0, extentRow: row, extentColumn: lastColumn))
+        } else {
+            select(CellRange(anchorRow: row, anchorColumn: 0, extentRow: row, extentColumn: lastColumn))
+        }
+    }
+
+    /// Handles a click on a cell (row -1 is the header). A second click on the lone
+    /// selected cell starts editing it.
+    func clickCell(row: Int, column: Int, modifiers: NSEvent.ModifierFlags) {
+        if modifiers.contains(.command) {
+            toggleCellSelection(row: row, column: column)
+        } else if modifiers.contains(.shift), selection != nil {
+            extendSelection(toRow: row, toColumn: column)
+        } else {
+            let wasSoleSelection = selection == .single(row: row, column: column) && extraSelections.isEmpty
+            let wasEditing = isEditing
+            selectCell(row: row, column: column)
+            if wasSoleSelection && !wasEditing {
+                beginEditing()
+            }
+        }
+    }
+
+    /// Clamps the selection to the document after rows or columns disappear (e.g. undo).
+    func validateSelection() {
+        let rows = document.rowCount
+        let columns = document.columnCount
+        extraSelections = extraSelections.compactMap { $0.clamped(rowCount: rows, columnCount: columns) }
+        // The active selection moves to the nearest cell rather than disappearing.
+        selection = selection.flatMap {
+            $0.clamped(rowCount: rows, columnCount: columns) ?? $0.pinned(rowCount: rows, columnCount: columns)
+        }
+        if selection == nil, !extraSelections.isEmpty {
+            selection = extraSelections.removeLast()
+        }
+    }
+
+    /// Selects a cell by address, with row 0 identifying the header.
     func selectCell(atAddress address: String) -> CellPosition? {
         let normalized = address.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         let letters = normalized.prefix { $0.isASCII && $0.isLetter }
@@ -318,7 +471,7 @@ final class TabState: Identifiable {
               !digits.isEmpty,
               digits.allSatisfy({ $0.isASCII && $0.isNumber }),
               let rowNumber = Int(digits),
-              rowNumber > 0 else { return nil }
+              rowNumber >= 0 else { return nil }
 
         var columnNumber = 0
         for scalar in letters.unicodeScalars {
@@ -337,101 +490,154 @@ final class TabState: Identifiable {
         return position
     }
 
-    /// Display label for the currently selected cell, e.g. "A1", "B", or "A1:C3".
+    /// Display label for the currently selected cell, e.g. "A1", "B0", or "A0:C3".
     var selectedCellAddress: String? {
         guard let sel = selection else { return nil }
         let anchorLetter = CSVDocument.columnLetter(for: sel.anchorColumn)
-        if sel.anchorRow == -1 && sel.isSingleCell { return anchorLetter }
-        let anchorAddr = sel.anchorRow == -1 ? anchorLetter : "\(anchorLetter)\(sel.anchorRow + 1)"
+        let anchorAddr = "\(anchorLetter)\(sel.anchorRow + 1)"
 
         if sel.isSingleCell { return anchorAddr }
 
         let extentLetter = CSVDocument.columnLetter(for: sel.extentColumn)
-        let extentAddr = sel.extentRow == -1 ? extentLetter : "\(extentLetter)\(sel.extentRow + 1)"
+        let extentAddr = "\(extentLetter)\(sel.extentRow + 1)"
         return "\(anchorAddr):\(extentAddr)"
     }
 
     /// The current text value of the anchor cell (read-only).
     var selectedCellValue: String {
         guard let sel = selection else { return "" }
-        if sel.anchorRow == -1 {
-            return document.headerValue(column: sel.anchorColumn)
-        }
-        return document.cellValue(row: sel.anchorRow, column: sel.anchorColumn)
+        return document.value(row: sel.anchorRow, column: sel.anchorColumn)
     }
 
-    /// Copies the current selection to the system pasteboard. A single cell copies its plain
-    /// value; a range copies as tab/newline-separated values (the standard spreadsheet format),
-    /// including the header row when it's part of the selection.
-    func copySelection() {
-        guard let sel = selection else { return }
+    // MARK: - Clipboard
+
+    /// The selected values as a grid. Disjoint ranges combine when they share the same
+    /// columns (stacked by row) or the same rows (joined by column), as in other
+    /// spreadsheets; any other combination can't be represented and returns nil.
+    func selectedGrid() -> [[String]]? {
+        let ranges = allSelectedRanges.compactMap {
+            $0.clamped(rowCount: document.rowCount, columnCount: document.columnCount)
+        }
+        guard let first = ranges.first else { return nil }
+
+        func values(_ range: CellRange) -> [[String]] {
+            (range.minRow...range.maxRow).map { row in
+                (range.minColumn...range.maxColumn).map { document.value(row: row, column: $0) }
+            }
+        }
+
+        if ranges.count == 1 { return values(first) }
+
+        if ranges.allSatisfy({ $0.minColumn == first.minColumn && $0.maxColumn == first.maxColumn }) {
+            let ordered = ranges.sorted { $0.minRow < $1.minRow }
+            guard zip(ordered, ordered.dropFirst()).allSatisfy({ $0.maxRow < $1.minRow }) else { return nil }
+            return ordered.flatMap(values)
+        }
+        if ranges.allSatisfy({ $0.minRow == first.minRow && $0.maxRow == first.maxRow }) {
+            let ordered = ranges.sorted { $0.minColumn < $1.minColumn }
+            guard zip(ordered, ordered.dropFirst()).allSatisfy({ $0.maxColumn < $1.minColumn }) else { return nil }
+            let parts = ordered.map(values)
+            return (0..<parts[0].count).map { row in parts.flatMap { $0[row] } }
+        }
+        return nil
+    }
+
+    /// Copies the selection to the system pasteboard. Other apps get the plain value of a
+    /// single cell, or tab/newline-separated values for a range; Panktira also writes the
+    /// exact values so they paste back unchanged. Returns false if nothing was copied.
+    @discardableResult
+    func copySelection() -> Bool {
+        guard let grid = selectedGrid() else {
+            if selection != nil { Self.presentMultipleSelectionAlert() }
+            return false
+        }
+
+        let text: String
+        if grid.count == 1, grid[0].count == 1 {
+            text = grid[0][0]
+        } else {
+            text = grid
+                .map { $0.map { CSVDocument.escapeField($0, delimiter: "\t") }.joined(separator: "\t") }
+                .joined(separator: "\n")
+        }
+
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
-
-        if sel.isSingleCell && extraSelections.isEmpty {
-            pasteboard.setString(selectedCellValue, forType: .string)
-            return
+        pasteboard.setString(text, forType: .string)
+        if let data = try? JSONEncoder().encode(grid) {
+            pasteboard.setData(data, forType: .panktiraCells)
         }
-
-        var lines: [String] = []
-        for row in sel.minRow...sel.maxRow {
-            var fields: [String] = []
-            for column in sel.minColumn...sel.maxColumn {
-                let value = row == -1 ? document.headerValue(column: column) : document.cellValue(row: row, column: column)
-                fields.append(CSVDocument.escapeField(value, delimiter: "\t"))
-            }
-            lines.append(fields.joined(separator: "\t"))
-        }
-        pasteboard.setString(lines.joined(separator: "\n"), forType: .string)
+        return true
     }
 
-    /// Pastes tab- or comma-separated values from the system pasteboard into the grid, starting at
-    /// the selection's anchor cell and growing rows/columns as needed. Quoted fields may contain
-    /// embedded delimiters or newlines without starting a new cell or row.
-    func pasteFromPasteboard() {
-        guard let sel = selection else { return }
-        guard let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else { return }
+    /// Copies the selection, then empties the copied cells as one undoable change.
+    func cutSelection() {
+        commitEditIfNeeded()
+        guard copySelection() else { return }
+        document.clearCells(in: allSelectedRanges)
+    }
 
-        let delimiter = CSVDocument.clipboardDelimiter(for: text)
-        let values = CSVDocument.parseCSV(text, delimiter: delimiter)
+    /// Pastes from the system pasteboard into the grid, starting at the selection's anchor
+    /// cell and growing rows/columns as needed. Panktira's own copies paste their exact
+    /// values; other text is split as tab- or comma-separated values.
+    func pasteFromPasteboard() {
+        commitEditIfNeeded()
+        guard let sel = selection else { return }
+        let pasteboard = NSPasteboard.general
+
+        let values: [[String]]
+        if let data = pasteboard.data(forType: .panktiraCells),
+           let grid = try? JSONDecoder().decode([[String]].self, from: data) {
+            values = grid
+        } else if let text = pasteboard.string(forType: .string), !text.isEmpty {
+            values = CSVDocument.parseCSV(text, delimiter: CSVDocument.clipboardDelimiter(for: text))
+        } else {
+            return
+        }
         guard !values.isEmpty else { return }
 
         document.pasteGrid(startRow: sel.anchorRow, startColumn: sel.anchorColumn, values: values)
-        syncColumnWidths()
 
         let endRow = sel.anchorRow + values.count - 1
-        let endColumn = sel.anchorColumn + (values.map(\.count).max() ?? 1) - 1
+        let endColumn = sel.anchorColumn + max(1, values.map(\.count).max() ?? 1) - 1
         selection = CellRange(anchorRow: sel.anchorRow, anchorColumn: sel.anchorColumn, extentRow: endRow, extentColumn: endColumn)
         extraSelections.removeAll()
     }
 
+    private static func presentMultipleSelectionAlert() {
+        let alert = NSAlert()
+        alert.messageText = "This command can’t be used on multiple selections."
+        alert.informativeText = "Select ranges that share the same rows or the same columns, or a single range, and try again."
+        alert.runModal()
+    }
+
     // MARK: - Editing
 
-    var isEditing: Bool = false
+    /// The cell being edited. Fixed when editing begins, so the edit is written to the
+    /// cell it started in even if the selection or grid changes before it's committed.
+    private(set) var editingCell: CellPosition?
     var editText: String = ""
 
+    var isEditing: Bool { editingCell != nil }
+
     func beginEditing() {
-        guard selectedRow != nil, selectedColumn != nil else { return }
+        guard let sel = selection else { return }
         editText = selectedCellValue
-        isEditing = true
+        editingCell = CellPosition(row: sel.anchorRow, column: sel.anchorColumn)
     }
 
     func commitEdit() {
-        guard isEditing else { return }
-        guard let col = selectedColumn, let row = selectedRow else {
-            isEditing = false
-            return
-        }
-        if row == -1 {
-            document.updateHeader(column: col, value: editText)
+        guard let cell = editingCell else { return }
+        editingCell = nil
+        if cell.row == -1 {
+            document.updateHeader(column: cell.column, value: editText)
         } else {
-            document.updateCell(row: row, column: col, value: editText)
+            document.updateCell(row: cell.row, column: cell.column, value: editText)
         }
-        isEditing = false
     }
 
     func cancelEdit() {
-        isEditing = false
+        editingCell = nil
         editText = ""
     }
 
@@ -442,7 +648,79 @@ final class TabState: Identifiable {
         commitEdit()
     }
 
+    // MARK: - Undo / Redo
+
+    /// Undo while editing discards the unfinished edit instead of an earlier change.
+    func undo() {
+        if isEditing {
+            cancelEdit()
+            return
+        }
+        document.undo()
+        validateSelection()
+    }
+
+    func redo() {
+        cancelEdit()
+        document.redo()
+        validateSelection()
+    }
+
+    var canUndo: Bool { isEditing || document.canUndo }
+    var canRedo: Bool { document.canRedo }
+
+    // MARK: - Sorting
+
+    func cycleSort(for column: Int) {
+        commitEditIfNeeded()
+        document.cycleSort(for: column)
+    }
+
     // MARK: - Arrow Key Navigation
+
+    var navigationRequest: CellNavigationRequest?
+
+    enum SelectionEdge {
+        case firstColumn, lastColumn, firstRow, lastRow
+    }
+
+    func jumpSelection(to edge: SelectionEdge, extending: Bool = false) {
+        guard !isEditing, let selection, document.columnCount > 0 else { return }
+        var row = extending ? selection.extentRow : selection.anchorRow
+        var column = extending ? selection.extentColumn : selection.anchorColumn
+
+        switch edge {
+        case .firstColumn:
+            column = 0
+        case .lastColumn:
+            column = document.columnCount - 1
+        case .firstRow:
+            row = -1
+        case .lastRow:
+            guard document.rowCount > 0 else { return }
+            row = document.rowCount - 1
+        }
+
+        if extending {
+            extendSelection(toRow: row, toColumn: column)
+        } else {
+            selectCell(row: row, column: column)
+        }
+        navigationRequest = CellNavigationRequest(position: CellPosition(row: row, column: column))
+    }
+
+    /// Reveals the active cell (or the extent when extending) on both axes, so a cell
+    /// that was scrolled off-screen sideways comes back into view after an arrow key.
+    func revealSelection(extending: Bool = false) {
+        guard let selection else { return }
+        let row = extending ? selection.extentRow : selection.anchorRow
+        let column = extending ? selection.extentColumn : selection.anchorColumn
+        // The header is pinned, so only its horizontal position can need scrolling.
+        navigationRequest = CellNavigationRequest(
+            position: CellPosition(row: row, column: column),
+            axes: row == -1 ? .horizontal : [.horizontal, .vertical]
+        )
+    }
 
     func moveSelectionUp() {
         guard let sel = selection else { return }
@@ -526,16 +804,16 @@ final class TabState: Identifiable {
     var searchText = ""
     var replaceText = ""
     var searchOptions = SearchOptions()
-    var searchResults: [CSVDocument.CellAddress] = []
+    private(set) var searchResults: [CSVDocument.CellAddress] = []
     var currentSearchIndex = 0
 
-    var highlightedCells: Set<CellPosition> {
-        Set(searchResults.map { CellPosition(row: $0.row, column: $0.column) })
-    }
+    /// Stored rather than computed: the grid reads these for every visible cell on
+    /// every render, so they are rebuilt only when the results change.
+    private(set) var highlightedCells: Set<CellPosition> = []
+    private(set) var highlightedRows: Set<Int> = []
 
-    var highlightedRows: Set<Int> {
-        Set(searchResults.map(\.row))
-    }
+    /// The document revision the current results describe.
+    @ObservationIgnored private var searchedRevision: Int?
 
     var focusedSearchCell: CellPosition? {
         guard !searchResults.isEmpty,
@@ -543,6 +821,25 @@ final class TabState: Identifiable {
               currentSearchIndex < searchResults.count else { return nil }
         let addr = searchResults[currentSearchIndex]
         return CellPosition(row: addr.row, column: addr.column)
+    }
+
+    private var searchMatcher: SearchMatcher? {
+        SearchMatcher(query: searchText, options: searchOptions)
+    }
+
+    private func setSearchResults(_ results: [CSVDocument.CellAddress]) {
+        searchResults = results
+        highlightedCells = Set(results.map { CellPosition(row: $0.row, column: $0.column) })
+        highlightedRows = Set(results.map(\.row))
+        if currentSearchIndex >= results.count {
+            currentSearchIndex = 0
+        }
+    }
+
+    private func clearSearchResults() {
+        setSearchResults([])
+        currentSearchIndex = 0
+        searchedRevision = nil
     }
 
     func showFind() {
@@ -553,8 +850,7 @@ final class TabState: Identifiable {
         showFindPanel = false
         searchText = ""
         replaceText = ""
-        searchResults = []
-        currentSearchIndex = 0
+        clearSearchResults()
     }
 
     func toggleFind() {
@@ -565,12 +861,44 @@ final class TabState: Identifiable {
         }
     }
 
+    /// Re-runs the search. Only scrolls when the focused match moves, so re-running the
+    /// same search doesn't pull the viewport back after the user has scrolled away.
     func performSearch() {
-        searchResults = document.findCells(matching: searchText, options: searchOptions)
-        if searchResults.isEmpty {
-            currentSearchIndex = 0
-        } else if currentSearchIndex >= searchResults.count {
-            currentSearchIndex = 0
+        let previousCell = focusedSearchCell
+        setSearchResults(searchMatcher.map { document.findCells(using: $0) } ?? [])
+        searchedRevision = document.revision
+        if let cell = focusedSearchCell, cell != previousCell {
+            navigationRequest = CellNavigationRequest(position: cell)
+        }
+    }
+
+    /// Brings results up to date after the document changes. A single-cell edit updates
+    /// just that cell's entry; anything else re-runs the search. Never scrolls.
+    func refreshSearchIfNeeded() {
+        guard showFindPanel, let matcher = searchMatcher else {
+            if !searchResults.isEmpty { clearSearchResults() }
+            return
+        }
+        let revision = document.revision
+        guard searchedRevision != revision else { return }
+        defer { searchedRevision = revision }
+
+        if let searched = searchedRevision, revision == searched + 1, let cell = document.lastChangedCell {
+            var results = searchResults
+            let index = results.partitioningIndex { ($0.row, $0.column) >= (cell.row, cell.column) }
+            let isListed = index < results.count && results[index] == cell
+            let matches = matcher.matches(document.value(row: cell.row, column: cell.column))
+            guard isListed != matches else { return }
+            if matches {
+                results.insert(cell, at: index)
+                if index <= currentSearchIndex, results.count > 1 { currentSearchIndex += 1 }
+            } else {
+                results.remove(at: index)
+                if index < currentSearchIndex { currentSearchIndex -= 1 }
+            }
+            setSearchResults(results)
+        } else {
+            setSearchResults(document.findCells(using: matcher))
         }
     }
 
@@ -597,39 +925,43 @@ final class TabState: Identifiable {
     private func selectFocusedCell() {
         guard let cell = focusedSearchCell else { return }
         selectCell(row: cell.row, column: cell.column)
+        navigationRequest = CellNavigationRequest(position: cell)
     }
 
     // MARK: - Replace Actions
 
     func replaceCurrent() {
-        guard !searchResults.isEmpty,
+        commitEditIfNeeded()
+        guard let matcher = searchMatcher,
               currentSearchIndex >= 0,
               currentSearchIndex < searchResults.count else { return }
 
-        let address = searchResults[currentSearchIndex]
-        let didReplace = document.replaceCell(
-            at: address,
-            query: searchText,
-            replacement: replaceText,
-            options: searchOptions
-        )
-
-        if didReplace {
-            performSearch()
-            if currentSearchIndex >= searchResults.count && !searchResults.isEmpty {
-                currentSearchIndex = searchOptions.wrapAround ? 0 : searchResults.count - 1
-            }
-            selectFocusedCell()
+        let replacedIndex = currentSearchIndex
+        let address = searchResults[replacedIndex]
+        guard document.replaceCell(at: address, using: matcher, replacement: replaceText) else { return }
+        setSearchResults(document.findCells(using: matcher))
+        searchedRevision = document.revision
+        guard !searchResults.isEmpty else {
+            currentSearchIndex = 0
+            return
         }
+        // The replaced match usually drops out, leaving the next match at the same
+        // index. If the replacement still matches, step past it instead.
+        var nextIndex = min(replacedIndex, searchResults.count)
+        if nextIndex < searchResults.count, searchResults[nextIndex] == address {
+            nextIndex += 1
+        }
+        if nextIndex >= searchResults.count {
+            nextIndex = searchOptions.wrapAround ? 0 : searchResults.count - 1
+        }
+        currentSearchIndex = nextIndex
+        selectFocusedCell()
     }
 
     func replaceAll() {
-        let count = document.replaceAll(
-            query: searchText,
-            replacement: replaceText,
-            options: searchOptions
-        )
-        if count > 0 {
+        commitEditIfNeeded()
+        guard let matcher = searchMatcher else { return }
+        if document.replaceAll(using: matcher, replacement: replaceText) > 0 {
             performSearch()
         }
     }
@@ -637,128 +969,97 @@ final class TabState: Identifiable {
     // MARK: - Row Operations
 
     func insertRowAbove() {
-        let index = selectedRow ?? 0
-        if index >= 0 {
-            document.insertRowAbove(index)
-        }
+        commitEditIfNeeded()
+        let index = max(0, selectedRow ?? 0)
+        document.insertRowAbove(index)
     }
 
     func insertRowBelow() {
+        commitEditIfNeeded()
         let index = selectedRow ?? (document.rowCount - 1)
-        if index >= 0 {
-            document.insertRowBelow(index)
-        }
+        document.insertRowBelow(max(-1, index))
     }
 
+    /// Deletes every row touched by the selection, including disjoint ranges. Selecting
+    /// the header deletes it, and the next remaining record becomes the header.
     func deleteSelectedRows() {
+        commitEditIfNeeded()
+        let ranges = allSelectedRanges
         guard let sel = selection else { return }
-        if sel.minRow == -1 {
-            let lastDataRow = min(sel.maxRow, document.rowCount - 1)
-            document.deleteRowsIncludingHeader(through: lastDataRow)
-            let newColumn = min(sel.anchorColumn, document.columnCount - 1)
-            selection = .single(row: -1, column: newColumn)
-            extraSelections.removeAll()
-            return
+        var indexes = IndexSet()
+        for range in ranges where range.maxRow >= 0 {
+            indexes.insert(integersIn: max(0, range.minRow)...range.maxRow)
         }
+        let includesHeader = ranges.contains { $0.minRow == -1 }
+        document.deleteRows(indexes, includingHeader: includesHeader)
 
-        let minRow = max(0, sel.minRow)
-        let maxRow = min(sel.maxRow, document.rowCount - 1)
-        guard minRow <= maxRow else { return }
-        document.deleteRows(minRow...maxRow)
-        let newRow = min(minRow, document.rowCount - 1)
-        selection = .single(row: newRow, column: sel.anchorColumn)
+        let column = min(sel.anchorColumn, document.columnCount - 1)
+        if includesHeader {
+            selection = .single(row: -1, column: column)
+        } else {
+            selection = .single(row: min(indexes.first ?? 0, document.rowCount - 1), column: column)
+        }
         extraSelections.removeAll()
     }
 
     // MARK: - Column Operations
 
     func insertColumnBefore() {
-        let index = selectedColumn ?? 0
-        let safeIndex = max(0, min(index, columnWidths.count))
-        columnWidths.insert(Self.defaultColumnWidth, at: safeIndex)
-        if var saved = widthsBeforeAutoFit {
-            saved.insert(Self.defaultColumnWidth, at: max(0, min(index, saved.count)))
-            widthsBeforeAutoFit = saved
-        }
-        document.insertColumnBefore(index)
+        commitEditIfNeeded()
+        document.insertColumnBefore(selectedColumn ?? 0)
     }
 
     func insertColumnAfter() {
-        let index = selectedColumn ?? (document.columnCount - 1)
-        let safeIndex = max(0, min(index + 1, columnWidths.count))
-        columnWidths.insert(Self.defaultColumnWidth, at: safeIndex)
-        if var saved = widthsBeforeAutoFit {
-            saved.insert(Self.defaultColumnWidth, at: max(0, min(index + 1, saved.count)))
-            widthsBeforeAutoFit = saved
-        }
-        document.insertColumnAfter(index)
+        commitEditIfNeeded()
+        document.insertColumnAfter(selectedColumn ?? (document.columnCount - 1))
     }
 
+    /// Deletes every column touched by the selection, including disjoint ranges.
     func deleteSelectedColumns() {
+        commitEditIfNeeded()
         guard let sel = selection else { return }
-        let minCol = max(0, sel.minColumn)
-        let maxCol = min(sel.maxColumn, document.columnCount - 1)
-        guard minCol <= maxCol else { return }
-        if minCol == 0, maxCol == document.columnCount - 1 {
-            columnWidths = [Self.defaultColumnWidth]
-        } else if maxCol < columnWidths.count {
-            columnWidths.removeSubrange(minCol...maxCol)
+        var indexes = IndexSet()
+        for range in allSelectedRanges {
+            indexes.insert(integersIn: range.minColumn...range.maxColumn)
         }
-        if var saved = widthsBeforeAutoFit {
-            if minCol == 0, maxCol == document.columnCount - 1 {
-                saved = [Self.defaultColumnWidth]
-            } else if maxCol < saved.count {
-                saved.removeSubrange(minCol...maxCol)
-            }
-            widthsBeforeAutoFit = saved
-        }
-        document.deleteColumns(minCol...maxCol)
-        syncColumnWidths()
-        let newCol = min(minCol, document.columnCount - 1)
-        selection = .single(row: sel.anchorRow, column: newCol)
+        document.deleteColumns(indexes)
+        let newColumn = min(indexes.first ?? 0, document.columnCount - 1)
+        selection = .single(row: min(sel.anchorRow, document.rowCount - 1), column: newColumn)
         extraSelections.removeAll()
     }
 
     // MARK: - Move Operations
 
     func moveRowUp() {
+        commitEditIfNeeded()
         guard let sel = selection, sel.anchorRow >= 0 else { return }
         let row = sel.anchorRow
         document.moveRowUp(row)
-        if row > 0 { selection = .single(row: row - 1, column: sel.anchorColumn) }
+        if row > 0 { selectCell(row: row - 1, column: sel.anchorColumn) }
     }
 
     func moveRowDown() {
+        commitEditIfNeeded()
         guard let sel = selection, sel.anchorRow >= 0 else { return }
         let row = sel.anchorRow
         document.moveRowDown(row)
-        if row < document.rowCount - 1 { selection = .single(row: row + 1, column: sel.anchorColumn) }
+        if row < document.rowCount - 1 { selectCell(row: row + 1, column: sel.anchorColumn) }
     }
 
     func moveColumnLeft() {
+        commitEditIfNeeded()
         guard let sel = selection else { return }
         let col = sel.anchorColumn
-        if col > 0, col < columnWidths.count {
-            columnWidths.swapAt(col, col - 1)
-        }
-        if col > 0, let count = widthsBeforeAutoFit?.count, col < count {
-            widthsBeforeAutoFit?.swapAt(col, col - 1)
-        }
         document.moveColumnLeft(col)
-        if col > 0 { selection = .single(row: sel.anchorRow, column: col - 1) }
+        if col > 0 { selectCell(row: sel.anchorRow, column: col - 1) }
     }
 
     func moveColumnRight() {
+        commitEditIfNeeded()
         guard let sel = selection else { return }
         let col = sel.anchorColumn
-        if col >= 0, col < columnWidths.count - 1 {
-            columnWidths.swapAt(col, col + 1)
-        }
-        if col >= 0, let count = widthsBeforeAutoFit?.count, col < count - 1 {
-            widthsBeforeAutoFit?.swapAt(col, col + 1)
-        }
         document.moveColumnRight(col)
-        if col < document.columnCount - 1 { selection = .single(row: sel.anchorRow, column: col + 1) }
+        if col < document.columnCount - 1 { selectCell(row: sel.anchorRow, column: col + 1) }
     }
 
     // MARK: - Tab Display Name
@@ -773,7 +1074,6 @@ final class TabState: Identifiable {
     // MARK: - Init
 
     init() {
-        syncColumnWidths()
         selectFirstCell()
     }
 }
@@ -783,6 +1083,107 @@ final class TabState: Identifiable {
 /// Top-level app state managing a collection of tabs.
 @Observable
 final class AppState {
+    private(set) var isTextInputFocused = false
+
+    /// Focus is sampled on every window update and key press; only write when it
+    /// changes so the Commands menu isn't invalidated on every event.
+    func updateTextInputFocus(_ focused: Bool) {
+        if isTextInputFocused != focused { isTextInputFocused = focused }
+    }
+
+    static func isTextInputResponder(_ responder: NSResponder?) -> Bool {
+        responder is NSTextView || responder is NSTextField
+    }
+
+    static var textInputHasFocus: Bool {
+        isTextInputResponder((NSApp.keyWindow ?? NSApp.currentEvent?.window)?.firstResponder)
+    }
+
+    var canNavigateCells: Bool {
+        !isTextInputFocused && !Self.textInputHasFocus
+            && !activeTab.isEditing && activeTab.selection != nil
+            && activeTab.document.columnCount > 0
+    }
+
+    func navigateCells(to edge: TabState.SelectionEdge, extending: Bool = false) {
+        // A field can gain focus immediately before menu validation catches up.
+        // Preserve the native text command even in that narrow timing window.
+        if let editor = (NSApp.keyWindow ?? NSApp.currentEvent?.window)?.firstResponder as? NSTextView {
+            let command: String
+            switch edge {
+            case .firstColumn: command = "moveToBeginningOfLine"
+            case .lastColumn: command = "moveToEndOfLine"
+            case .firstRow: command = "moveToBeginningOfDocument"
+            case .lastRow: command = "moveToEndOfDocument"
+            }
+            let selector = NSSelectorFromString(command + (extending ? "AndModifySelection:" : ":"))
+            editor.doCommand(by: selector)
+            return
+        }
+        guard canNavigateCells else { return }
+        activeTab.jumpSelection(to: edge, extending: extending)
+    }
+
+    // MARK: - Text-Aware Commands
+
+    /// The field editor of the focused text field or cell editor, if any.
+    private static var focusedTextView: NSTextView? {
+        NSApp.keyWindow?.firstResponder as? NSTextView
+    }
+
+    /// Undo goes to the focused text field (cell editor, address bar, Find) first,
+    /// and to the spreadsheet only when no text is being edited.
+    func undo() {
+        if Self.focusedTextView != nil {
+            NSApp.sendAction(Selector(("undo:")), to: nil, from: nil)
+        } else {
+            activeTab.undo()
+        }
+    }
+
+    func redo() {
+        if Self.focusedTextView != nil {
+            NSApp.sendAction(Selector(("redo:")), to: nil, from: nil)
+        } else {
+            activeTab.redo()
+        }
+    }
+
+    var canUndo: Bool { isTextInputFocused || activeTab.canUndo }
+    var canRedo: Bool { isTextInputFocused || activeTab.canRedo }
+
+    func cut() {
+        if Self.focusedTextView != nil {
+            NSApp.sendAction(#selector(NSText.cut(_:)), to: nil, from: nil)
+        } else {
+            activeTab.cutSelection()
+        }
+    }
+
+    func copy() {
+        if Self.focusedTextView != nil {
+            NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: nil)
+        } else {
+            activeTab.copySelection()
+        }
+    }
+
+    func paste() {
+        if Self.focusedTextView != nil {
+            NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: nil)
+        } else {
+            activeTab.pasteFromPasteboard()
+        }
+    }
+
+    func selectAll() {
+        if Self.focusedTextView != nil {
+            NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: nil)
+        } else {
+            activeTab.selectAll()
+        }
+    }
+
     // MARK: - Tabs
 
     var tabs: [TabState] = []
@@ -797,17 +1198,47 @@ final class AppState {
     }
 
     init() {
-        let initialTab = TabState()
-        tabs = [initialTab]
+        tabs = [makeTab()]
         activeTabIndex = 0
     }
 
     // MARK: - Tab Management
 
+    /// Creates a tab whose Save As won't leave a file open in two tabs.
+    private func makeTab() -> TabState {
+        let tab = TabState()
+        tab.document.shouldSaveAs = { [weak self, weak tab] url in
+            self?.confirmSaveAs(to: url, from: tab) ?? true
+        }
+        return tab
+    }
+
+    /// Saving over a file that another tab shows would leave two tabs editing it, so
+    /// the other tab is closed, with confirmation, before the save goes ahead.
+    private func confirmSaveAs(to url: URL, from tab: TabState?) -> Bool {
+        let key = url.standardizedFileURL
+        guard let other = tabs.first(where: { $0 !== tab && $0.document.fileURL?.standardizedFileURL == key })
+        else { return true }
+
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "“\(url.lastPathComponent)” is open in another tab."
+        alert.informativeText = other.document.isModified || other.isEditing
+            ? "Replacing it closes that tab, and its unsaved changes will be lost."
+            : "Replacing it closes that tab."
+        alert.addButton(withTitle: "Replace")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return false }
+
+        other.cancelEdit()
+        removeTab(other)
+        return true
+    }
+
     /// Create a new tab with a blank document and switch to it.
     func newTab() {
-        let tab = TabState()
-        tabs.append(tab)
+        activeTab.commitEditIfNeeded()
+        tabs.append(makeTab())
         activeTabIndex = tabs.count - 1
     }
 
@@ -819,31 +1250,28 @@ final class AppState {
         tab.commitEditIfNeeded()
 
         if tab.document.isModified {
-            let alert = NSAlert()
-            alert.messageText = "Do you want to save changes to \"\(tab.tabDisplayName)\"?"
-            alert.informativeText = "Your changes will be lost if you don't save them."
-            alert.alertStyle = .warning
-            alert.addButton(withTitle: "Save")
-            alert.addButton(withTitle: "Don't Save")
-            alert.addButton(withTitle: "Cancel")
-
-            let response = alert.runModal()
-            switch response {
-            case .alertFirstButtonReturn:
+            switch Self.askToSaveChanges(named: tab.tabDisplayName) {
+            case .save:
                 guard tab.document.save() else { return }
-            case .alertSecondButtonReturn:
-                break // Don't save — proceed
-            default:
-                return // Cancel — abort close
+            case .discard:
+                break
+            case .cancel:
+                return
             }
         }
 
+        removeTab(tab)
+    }
+
+    /// Removes a tab without asking, keeping the active tab where it was. Tabs are found
+    /// by identity because a save can close another tab and shift indexes.
+    private func removeTab(_ tab: TabState) {
+        guard let index = tabs.firstIndex(where: { $0 === tab }) else { return }
         tabs.remove(at: index)
 
         if tabs.isEmpty {
             // Always keep at least one tab
-            let freshTab = TabState()
-            tabs.append(freshTab)
+            tabs.append(makeTab())
             activeTabIndex = 0
         } else if activeTabIndex >= tabs.count {
             activeTabIndex = tabs.count - 1
@@ -876,16 +1304,31 @@ final class AppState {
     /// Switch to a specific tab index.
     func switchToTab(at index: Int) {
         guard index >= 0, index < tabs.count, index != activeTabIndex else { return }
-
-        // Commit any in-progress edit on the old tab
-        if activeTab.isEditing {
-            activeTab.commitEdit()
-        }
-
+        activeTab.commitEditIfNeeded()
         activeTabIndex = index
     }
 
     // MARK: - Unsaved Changes Confirmation
+
+    enum SaveChoice {
+        case save, discard, cancel
+    }
+
+    static func askToSaveChanges(named name: String) -> SaveChoice {
+        let alert = NSAlert()
+        alert.messageText = "Do you want to save changes to \"\(name)\"?"
+        alert.informativeText = "Your changes will be lost if you don't save them."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Don't Save")
+        alert.addButton(withTitle: "Cancel")
+
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: return .save
+        case .alertSecondButtonReturn: return .discard
+        default: return .cancel
+        }
+    }
 
     func confirmDiscardingChanges(on tab: TabState, action: @escaping () -> Void) {
         tab.commitEditIfNeeded()
@@ -895,25 +1338,44 @@ final class AppState {
             return
         }
 
-        let alert = NSAlert()
-        alert.messageText = "Do you want to save changes to your document?"
-        alert.informativeText = "Your changes will be lost if you don't save them."
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "Save")
-        alert.addButton(withTitle: "Don't Save")
-        alert.addButton(withTitle: "Cancel")
-
-        let response = alert.runModal()
-        switch response {
-        case .alertFirstButtonReturn:
+        switch Self.askToSaveChanges(named: tab.tabDisplayName) {
+        case .save:
             if tab.document.save() {
                 action()
             }
-        case .alertSecondButtonReturn:
+        case .discard:
             action()
-        default:
+        case .cancel:
             break
         }
+    }
+
+    /// Offers to save every modified tab, showing each one as it asks. Returns false if
+    /// the user cancels or a save fails. Used for both window close and quit.
+    func confirmClosingAllTabs() -> Bool {
+        for tab in tabs {
+            // Saving one tab can close another (Save As over its file), so skip tabs
+            // that are already gone.
+            guard let index = tabs.firstIndex(where: { $0 === tab }) else { continue }
+            tab.commitEditIfNeeded()
+            guard tab.document.isModified else { continue }
+            activeTabIndex = index
+            switch Self.askToSaveChanges(named: tab.tabDisplayName) {
+            case .save:
+                guard tab.document.save() else { return false }
+            case .discard:
+                continue
+            case .cancel:
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Replaces every tab with one blank tab, after the user has chosen to close them all.
+    func discardAllTabs() {
+        tabs = [makeTab()]
+        activeTabIndex = 0
     }
 
     // MARK: - Safe Document Operations (operate on active tab)
@@ -921,45 +1383,103 @@ final class AppState {
     func safeNewDocument() {
         let tab = activeTab
         confirmDiscardingChanges(on: tab) {
-            tab.document.newDocument()
-            tab.selectFirstCell()
-            tab.resetColumnWidths()
+            tab.replaceDocument(with: ParsedCSV(headerRow: ["A", "B", "C"],
+                                                rows: Array(repeating: ["", "", ""], count: 3)),
+                                from: nil)
         }
     }
 
     func safeOpenFile() {
         let tab = activeTab
-        confirmDiscardingChanges(on: tab) {
-            if tab.document.openFile() {
-                tab.selectFirstCell()
-                tab.resetColumnWidths()
-            }
+        confirmDiscardingChanges(on: tab) { [self] in
+            guard let url = CSVDocument.chooseFileToOpen() else { return }
+            load(url, replacing: tab, ifUnchangedSince: tab.document.revision)
         }
     }
 
     func safeLoadFile(at url: URL) {
         let tab = activeTab
-        confirmDiscardingChanges(on: tab) {
-            tab.document.loadFile(at: url)
-            tab.selectFirstCell()
-            tab.resetColumnWidths()
+        confirmDiscardingChanges(on: tab) { [self] in
+            load(url, replacing: tab, ifUnchangedSince: tab.document.revision)
         }
     }
 
-    /// Opens a file from outside the app (Finder, "Open With", or a cold launch). Loads into the
-    /// active tab if it's still blank and untouched; otherwise opens a new tab, so the app's
-    /// single window gains a tab instead of a second window shadowing the same state.
+    /// Opens a file from outside the app (Finder, "Open With", drag and drop, or a cold
+    /// launch). A file that's already open is brought forward. Otherwise it loads into
+    /// the active tab if that tab is still blank and untouched — after committing any
+    /// unfinished edit, which makes it touched — or into a new tab.
     func openExternalFile(at url: URL) {
         let tab = activeTab
-        if tab.document.fileURL == nil, !tab.document.isModified {
-            tab.document.loadFile(at: url)
-            tab.selectFirstCell()
-            tab.resetColumnWidths()
-        } else {
-            newTab()
-            activeTab.document.loadFile(at: url)
-            activeTab.selectFirstCell()
-            activeTab.resetColumnWidths()
+        tab.commitEditIfNeeded()
+        load(url, replacing: tab.isPristine ? tab : nil, ifUnchangedSince: tab.document.revision)
+    }
+
+    /// Files being read for opening, so a second request for the same file while the
+    /// first is in flight doesn't produce a second tab.
+    @ObservationIgnored private var pendingOpens: Set<URL> = []
+
+    /// Whether opened files are added to File > Open Recent. Tests turn this off: they
+    /// run inside the app, and the recent list is shared with real use.
+    @ObservationIgnored var addsToRecentDocuments = true
+
+    /// Whether any file is still being read for opening.
+    var isOpeningFiles: Bool { !pendingOpens.isEmpty }
+
+    /// The tab other than `excluded` that already shows `url`, if any.
+    private func tabIndex(showing url: URL, excluding excluded: TabState?) -> Int? {
+        tabs.firstIndex { $0 !== excluded && $0.document.fileURL?.standardizedFileURL == url }
+    }
+
+    /// Reads and parses `url` off the main thread, then shows it. It replaces `tab` only
+    /// if that tab is still open, not being edited, and unchanged since `revision`;
+    /// otherwise the file opens in a new tab so nothing typed meanwhile is lost — unless
+    /// that tab already shows the file, in which case its edits win and the read is dropped.
+    ///
+    /// A file never opens in two tabs, where separate edits would overwrite each other
+    /// on save: a tab already showing it is brought forward instead, both before reading
+    /// and again after, since another open may have finished in the meantime. `tab`
+    /// itself may show the file, which reloads it.
+    private func load(_ url: URL, replacing tab: TabState?, ifUnchangedSince revision: Int) {
+        let key = url.standardizedFileURL
+        if let index = tabIndex(showing: key, excluding: tab) {
+            switchToTab(at: index)
+            return
+        }
+        guard pendingOpens.insert(key).inserted else { return }
+
+        Task {
+            defer { pendingOpens.remove(key) }
+            let table: ParsedCSV
+            do {
+                table = try await CSVDocument.read(from: url)
+            } catch {
+                FileErrorAlert.present(error, verb: "open", url: url)
+                return
+            }
+
+            if let index = tabIndex(showing: key, excluding: tab) {
+                switchToTab(at: index)
+                return
+            }
+            if let tab, let index = tabs.firstIndex(where: { $0 === tab }),
+               !tab.isEditing, tab.document.revision == revision {
+                tab.replaceDocument(with: table, from: url)
+                activeTabIndex = index
+            } else if let index = tabIndex(showing: key, excluding: nil) {
+                // The target tab was reloading its own file and changed meanwhile. It
+                // still shows the file, so keep its edits and drop the reloaded copy
+                // rather than opening the file in a second tab.
+                switchToTab(at: index)
+            } else {
+                activeTab.commitEditIfNeeded()
+                let newTab = makeTab()
+                newTab.replaceDocument(with: table, from: url)
+                tabs.append(newTab)
+                activeTabIndex = tabs.count - 1
+            }
+            if addsToRecentDocuments {
+                NSDocumentController.shared.noteNewRecentDocumentURL(url)
+            }
         }
     }
 }

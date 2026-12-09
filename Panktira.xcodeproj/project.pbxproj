@@ -6,8 +6,19 @@
 	objectVersion = 77;
 	objects = {
 
+/* Begin PBXContainerItemProxy section */
+		18A72D2830C8DDCA00BEB69D /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 188D0E4D2F9028F40062BA16 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 188D0E542F9028F40062BA16;
+			remoteInfo = Panktira;
+		};
+/* End PBXContainerItemProxy section */
+
 /* Begin PBXFileReference section */
 		188D0E552F9028F40062BA16 /* Panktira.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Panktira.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		18A72D2130C8DDCA00BEB69D /* PanktiraTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = PanktiraTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		18BACF9A30370DEB007BACD1 /* Panktira-Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = "Panktira-Info.plist"; sourceTree = "<group>"; };
 		18DB867F2F996C21000D32B4 /* README.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = README.md; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -35,6 +46,11 @@
 			path = Source;
 			sourceTree = "<group>";
 		};
+		18A72D2230C8DDCA00BEB69D /* PanktiraTests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = PanktiraTests;
+			sourceTree = "<group>";
+		};
 		18DB86072F992838000D32B4 /* Supporting Files */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
 			exceptions = (
@@ -53,6 +69,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		18A72D1E30C8DDCA00BEB69D /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -63,6 +86,7 @@
 				18DB867F2F996C21000D32B4 /* README.md */,
 				18DB86072F992838000D32B4 /* Supporting Files */,
 				188D0E572F9028F40062BA16 /* Source */,
+				18A72D2230C8DDCA00BEB69D /* PanktiraTests */,
 				188D0E562F9028F40062BA16 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -71,6 +95,7 @@
 			isa = PBXGroup;
 			children = (
 				188D0E552F9028F40062BA16 /* Panktira.app */,
+				18A72D2130C8DDCA00BEB69D /* PanktiraTests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -101,6 +126,29 @@
 			productReference = 188D0E552F9028F40062BA16 /* Panktira.app */;
 			productType = "com.apple.product-type.application";
 		};
+		18A72D2030C8DDCA00BEB69D /* PanktiraTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 18A72D2530C8DDCA00BEB69D /* Build configuration list for PBXNativeTarget "PanktiraTests" */;
+			buildPhases = (
+				18A72D1D30C8DDCA00BEB69D /* Sources */,
+				18A72D1E30C8DDCA00BEB69D /* Frameworks */,
+				18A72D1F30C8DDCA00BEB69D /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				18A72D2930C8DDCA00BEB69D /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				18A72D2230C8DDCA00BEB69D /* PanktiraTests */,
+			);
+			name = PanktiraTests;
+			packageProductDependencies = (
+			);
+			productName = PanktiraTests;
+			productReference = 18A72D2130C8DDCA00BEB69D /* PanktiraTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -108,11 +156,14 @@
 			isa = PBXProject;
 			attributes = {
 				BuildIndependentTargetsInParallel = 1;
-				LastSwiftUpdateCheck = 2630;
+				LastSwiftUpdateCheck = 2720;
 				LastUpgradeCheck = 2700;
 				TargetAttributes = {
 					188D0E542F9028F40062BA16 = {
 						CreatedOnToolsVersion = 26.3;
+					};
+					18A72D2030C8DDCA00BEB69D = {
+						CreatedOnToolsVersion = 27.2;
 					};
 				};
 			};
@@ -131,12 +182,20 @@
 			projectRoot = "";
 			targets = (
 				188D0E542F9028F40062BA16 /* Panktira */,
+				18A72D2030C8DDCA00BEB69D /* PanktiraTests */,
 			);
 		};
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
 		188D0E532F9028F40062BA16 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		18A72D1F30C8DDCA00BEB69D /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -153,7 +212,22 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		18A72D1D30C8DDCA00BEB69D /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		18A72D2930C8DDCA00BEB69D /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 188D0E542F9028F40062BA16 /* Panktira */;
+			targetProxy = 18A72D2830C8DDCA00BEB69D /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
 		188D0E5E2F9028F50062BA16 /* Debug */ = {
@@ -352,6 +426,50 @@
 			};
 			name = Release;
 		};
+		18A72D2630C8DDCA00BEB69D /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 26.1;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.banana.PanktiraTests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				STRING_CATALOG_GENERATE_SYMBOLS = NO;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Panktira.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Panktira";
+			};
+			name = Debug;
+		};
+		18A72D2730C8DDCA00BEB69D /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 26.1;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.banana.PanktiraTests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				STRING_CATALOG_GENERATE_SYMBOLS = NO;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Panktira.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Panktira";
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -369,6 +487,15 @@
 			buildConfigurations = (
 				188D0E612F9028F50062BA16 /* Debug */,
 				188D0E622F9028F50062BA16 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		18A72D2530C8DDCA00BEB69D /* Build configuration list for PBXNativeTarget "PanktiraTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				18A72D2630C8DDCA00BEB69D /* Debug */,
+				18A72D2730C8DDCA00BEB69D /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

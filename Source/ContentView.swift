@@ -24,7 +24,11 @@ struct ContentView: View {
             Divider()
 
             // Active tab content
+            // A tab's grid is rebuilt when it becomes active or its document is replaced.
+            // Everything it shows (scroll position, widths, auto-fit, selection, find)
+            // lives in TabState, so switching back restores it.
             TabContentView(appState: appState, tabState: appState.activeTab)
+                .id(TabContentID(tab: appState.activeTab.id, generation: appState.activeTab.contentGeneration))
         }
         .background(Color(nsColor: .controlBackgroundColor))
         .background(WindowCloseInterceptor(appState: appState))
@@ -88,6 +92,12 @@ struct ContentView: View {
         }
         return true
     }
+}
+
+/// Identity for the active tab's content view.
+private struct TabContentID: Hashable {
+    let tab: UUID
+    let generation: Int
 }
 
 // MARK: - Tab Bar Item
@@ -229,7 +239,6 @@ private struct TabContentView: View {
     @State private var addressText = ""
     @State private var addressBeforeEditing = ""
     @State private var isEditingAddress = false
-    @State private var navigationRequest: CellNavigationRequest?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -248,36 +257,7 @@ private struct TabContentView: View {
             }
 
             // Spreadsheet
-            SpreadsheetView(
-                document: tabState.document,
-                highlightedCells: tabState.highlightedCells,
-                highlightedRows: tabState.highlightedRows,
-                focusedSearchCell: tabState.focusedSearchCell,
-                navigationRequest: navigationRequest,
-                selection: Binding(
-                    get: { tabState.selection },
-                    set: { tabState.selection = $0 }
-                ),
-                extraSelections: Binding(
-                    get: { tabState.extraSelections },
-                    set: { tabState.extraSelections = $0 }
-                ),
-                isEditing: Binding(
-                    get: { tabState.isEditing },
-                    set: { tabState.isEditing = $0 }
-                ),
-                editText: $tabState.editText,
-                columnWidths: $tabState.columnWidths,
-                cellHeight: tabState.scaledCellHeight,
-                rowNumberWidth: tabState.scaledRowNumberWidth,
-                bodyFontSize: tabState.scaledBodyFontSize,
-                captionFontSize: tabState.scaledCaptionFontSize,
-                zoomLevel: tabState.zoomLevel,
-                onCommitEdit: { tabState.commitEdit() },
-                onCancelEdit: { tabState.cancelEdit() },
-                onBeginEditing: { tabState.beginEditing() },
-                onToggleCellSelection: { row, col in tabState.toggleCellSelection(row: row, column: col) }
-            )
+            SpreadsheetView(tabState: tabState)
 
             Divider()
 
@@ -288,6 +268,11 @@ private struct TabContentView: View {
                 .background(.regularMaterial)
         }
         .animation(.easeInOut(duration: 0.2), value: tabState.showFindPanel)
+        .onChange(of: tabState.document.revision) { _, _ in
+            // Keeps highlights and Find Next pointing at current cells after edits,
+            // sorting, deletions, undo, and document replacement.
+            tabState.refreshSearchIfNeeded()
+        }
     }
 
     // MARK: - Formula Bar
@@ -299,7 +284,7 @@ private struct TabContentView: View {
         if let position = tabState.selectCell(atAddress: addressText) {
             addressText = tabState.selectedCellAddress ?? ""
             addressBeforeEditing = addressText
-            navigationRequest = CellNavigationRequest(position: position)
+            tabState.navigationRequest = CellNavigationRequest(position: position)
         } else {
             addressText = addressBeforeEditing
         }
@@ -485,33 +470,13 @@ private struct WindowCloseInterceptor: NSViewRepresentable {
         }
 
         func windowShouldClose(_ sender: NSWindow) -> Bool {
-            // Check all tabs for unsaved changes
-            for tab in appState.tabs {
-                tab.commitEditIfNeeded()
-                guard tab.document.isModified else { continue }
-
-                let alert = NSAlert()
-                alert.messageText = "Do you want to save changes to \"\(tab.tabDisplayName)\"?"
-                alert.informativeText = "Your changes will be lost if you don't save them."
-                alert.alertStyle = .warning
-                alert.addButton(withTitle: "Save")
-                alert.addButton(withTitle: "Don't Save")
-                alert.addButton(withTitle: "Cancel")
-
-                let response = alert.runModal()
-                switch response {
-                case .alertFirstButtonReturn:
-                    guard tab.document.save() else { return false }
-                case .alertSecondButtonReturn:
-                    continue
-                default:
-                    return false
-                }
-            }
-            return true
+            appState.confirmClosingAllTabs()
         }
 
         func windowWillClose(_ notification: Notification) {
+            // The user has already chosen what to do with every tab. Clearing them now
+            // keeps quit, which follows closing the only window, from asking again.
+            appState.discardAllTabs()
             originalDelegate?.windowWillClose?(notification)
         }
     }
@@ -536,12 +501,50 @@ private struct KeyboardEventHandler: NSViewRepresentable {
         coordinator.stop()
     }
 
-    final class Coordinator {
+    final class Coordinator: NSObject {
         private var monitor: Any?
+        private weak var appState: AppState?
+
+        @objc private func updateTextFocus(_ notification: Notification) {
+            let window = NSApp.keyWindow
+                ?? (notification.object as? NSWindow)
+                ?? (notification.object as? NSView)?.window
+            if notification.name == NSText.didEndEditingNotification
+                || notification.name == NSControl.textDidEndEditingNotification {
+                // End-editing notifications can precede the responder handoff.
+                Task { @MainActor [weak self, weak window] in
+                    let currentWindow = NSApp.keyWindow ?? window
+                    self?.appState?.updateTextInputFocus(AppState.isTextInputResponder(currentWindow?.firstResponder))
+                }
+            } else {
+                appState?.updateTextInputFocus(AppState.isTextInputResponder(window?.firstResponder))
+            }
+        }
 
         func start(appState: AppState) {
+            self.appState = appState
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(updateTextFocus(_:)),
+                name: NSWindow.didUpdateNotification, object: nil
+            )
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(updateTextFocus(_:)),
+                name: NSText.didBeginEditingNotification, object: nil
+            )
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(updateTextFocus(_:)),
+                name: NSText.didEndEditingNotification, object: nil
+            )
+            for name in [NSControl.textDidBeginEditingNotification,
+                         NSControl.textDidEndEditingNotification,
+                         NSTextView.didChangeSelectionNotification] {
+                NotificationCenter.default.addObserver(
+                    self, selector: #selector(updateTextFocus(_:)), name: name, object: nil
+                )
+            }
             monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
                 let tabState = appState.activeTab
+                appState.updateTextInputFocus(AppState.isTextInputResponder(event.window?.firstResponder))
 
                 if let responder = event.window?.firstResponder,
                    responder is NSTextView || responder is NSTextField {
@@ -557,7 +560,7 @@ private struct KeyboardEventHandler: NSViewRepresentable {
                 let shiftHeld = modifiers.contains(.shift)
                 let commandModifiers: NSEvent.ModifierFlags = [.command, .control, .option]
 
-                // Let command-modified arrows reach SwiftUI's menu key equivalents.
+                // Let other modified arrows reach SwiftUI's menu key equivalents.
                 // This includes the Control-Option shortcuts for moving rows and columns.
                 if !modifiers.intersection(commandModifiers).isEmpty {
                     return event
@@ -568,32 +571,40 @@ private struct KeyboardEventHandler: NSViewRepresentable {
                     guard !tabState.isEditing else { return event }
                     if shiftHeld {
                         tabState.extendSelectionUp()
+                        tabState.revealSelection(extending: true)
                     } else {
                         tabState.moveSelectionUp()
+                        tabState.revealSelection()
                     }
                     return nil
                 case 125: // Down arrow
                     guard !tabState.isEditing else { return event }
                     if shiftHeld {
                         tabState.extendSelectionDown()
+                        tabState.revealSelection(extending: true)
                     } else {
                         tabState.moveSelectionDown()
+                        tabState.revealSelection()
                     }
                     return nil
                 case 123: // Left arrow
                     guard !tabState.isEditing else { return event }
                     if shiftHeld {
                         tabState.extendSelectionLeft()
+                        tabState.revealSelection(extending: true)
                     } else {
                         tabState.moveSelectionLeft()
+                        tabState.revealSelection()
                     }
                     return nil
                 case 124: // Right arrow
                     guard !tabState.isEditing else { return event }
                     if shiftHeld {
                         tabState.extendSelectionRight()
+                        tabState.revealSelection(extending: true)
                     } else {
                         tabState.moveSelectionRight()
+                        tabState.revealSelection()
                     }
                     return nil
                 case 36: // Return
@@ -627,6 +638,7 @@ private struct KeyboardEventHandler: NSViewRepresentable {
         }
 
         func stop() {
+            NotificationCenter.default.removeObserver(self)
             if let monitor {
                 NSEvent.removeMonitor(monitor)
             }
